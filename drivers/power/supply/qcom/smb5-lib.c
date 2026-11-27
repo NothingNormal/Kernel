@@ -2370,6 +2370,12 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 		return rc;
 	}
 
+	if (chg->chg_disable_votable &&
+	    get_client_vote(chg->chg_disable_votable, BYPASS_VOTER)) {
+		val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
 	rc = smblib_get_prop_batt_health(chg, &pval);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't get batt health rc=%d\n", rc);
@@ -2677,19 +2683,10 @@ int smblib_get_prop_batt_charge_done(struct smb_charger *chg,
 int smblib_get_prop_battery_charging_enabled(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
-	int rc;
-	u8 reg;
+	if (!chg->chg_disable_votable)
+		return -EINVAL;
 
-	rc = smblib_read(chg, CHARGING_ENABLE_CMD_REG, &reg);
-	if (rc < 0) {
-		smblib_err(chg,
-			"Couldn't read battery CHARGING_ENABLE_CMD rc=%d\n",
-			rc);
-		return rc;
-	}
-
-	reg = reg & CHARGING_ENABLE_CMD_BIT;
-	val->intval = (reg == CHARGING_ENABLE_CMD_BIT);
+	val->intval = !get_client_vote(chg->chg_disable_votable, BYPASS_VOTER);
 	return 0;
 }
 
@@ -2989,32 +2986,44 @@ static int smblib_therm_charging(struct smb_charger *chg)
 int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 			  const union power_supply_propval *val)
 {
-  int rc;
+	bool disable = !val->intval;
+	int rc;
 
-  smblib_dbg(chg, PR_MISC, "%s intval= %x\n",__FUNCTION__,val->intval);
+	if (!chg->chg_disable_votable)
+		return -EINVAL;
 
-  if (1 == val->intval) {
-	  rc = smblib_masked_write(chg, CHARGING_ENABLE_CMD_REG,
-		  CHARGING_ENABLE_CMD_BIT,CHARGING_ENABLE_CMD_BIT);
-	  if (rc < 0) {
-		  smblib_err(chg, "Couldn't enable charging rc=%d\n",
-					  rc);
-		  return rc;
-	  }
-  }
-  else if (0 == val->intval) {
-	  rc = smblib_masked_write(chg, CHARGING_ENABLE_CMD_REG,
-		  CHARGING_ENABLE_CMD_BIT,0);
-	  if (rc < 0) {
-		  smblib_err(chg, "Couldn't disable charging rc=%d\n",
-					  rc);
-		  return rc;
-	  }
-  }
-  else
-	  smblib_err(chg, "Couldn't disable charging rc=%d\n",rc);
+	smblib_dbg(chg, PR_MISC, "%s intval=%d (bypass=%d)\n",
+		__func__, val->intval, disable);
 
-  return 0;
+	if (!chg->cp_disable_votable)
+		chg->cp_disable_votable = find_votable("CP_DISABLE");
+	if (chg->cp_disable_votable) {
+		rc = vote(chg->cp_disable_votable, BYPASS_VOTER, disable, 0);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't vote CP_DISABLE BYPASS_VOTER=%d rc=%d\n",
+				disable, rc);
+	}
+
+	if (chg->pl_disable_votable) {
+		rc = vote(chg->pl_disable_votable, BYPASS_VOTER, disable, 0);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't vote PL_DISABLE BYPASS_VOTER=%d rc=%d\n",
+				disable, rc);
+	}
+
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, disable, 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't vote CHG_DISABLE BYPASS_VOTER=%d rc=%d\n",
+			disable, rc);
+		return rc;
+	}
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+	if (chg->usb_psy)
+		power_supply_changed(chg->usb_psy);
+
+	return 0;
 }
 
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
