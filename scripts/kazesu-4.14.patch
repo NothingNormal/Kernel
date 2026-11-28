@@ -689,7 +689,7 @@ index f3622280..5d295eab 100644
  
  void ksu_stop_ksud_execve_hook(void)
 diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
-index fdbb5dea..11921436 100644
+index fdbb5dea..f601a9f6 100644
 --- a/kernel/hook/arm64/patch_memory.c
 +++ b/kernel/hook/arm64/patch_memory.c
 @@ -7,6 +7,7 @@
@@ -717,7 +717,44 @@ index fdbb5dea..11921436 100644
  // https://github.com/fuqiuluo/ovo/blob/f7da411458e87d32438dc14fce5a3313ed0c967e/ovo/mmuhack.c#L21
  
  // Translate a kernel virtual address to a physical address by walking the
-@@ -92,8 +103,12 @@ fail:
+@@ -45,22 +56,34 @@ unsigned long phys_from_virt(unsigned long addr, int *err)
+ #endif
+ 
+     pud = pud_offset(p4d, addr);
+-    if (pud_none(*pud) || pud_bad(*pud))
++    if (pud_none(*pud))
+         goto fail;
+ #if defined(pud_leaf)
+     if (pud_leaf(*pud)) {
+         return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
+     }
++#else
++    if (pud_sect(*pud)) {
++        return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
++    }
+ #endif
++    if (pud_bad(*pud))
++        goto fail;
+ 
+     pmd = pmd_offset(pud, addr);
++    if (pmd_none(*pmd))
++        goto fail;
+ #if defined(pmd_leaf)
+     if (pmd_leaf(*pmd)) {
+         return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
+     }
++#else
++    if (pmd_sect(*pmd)) {
++        return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
++    }
+ #endif
+ 
+-    if (pmd_none(*pmd) || pmd_bad(*pmd))
++    if (pmd_bad(*pmd))
+         goto fail;
+ 
+     pte = pte_offset_kernel(pmd, addr);
+@@ -92,8 +115,12 @@ fail:
  #define ksu_flush_icache(start, end) caches_clean_inval_pou(start, end)
  #else
  #define ksu_flush_dcache(start, sz) __flush_dcache_area((void *)start, sz)
@@ -730,7 +767,7 @@ index fdbb5dea..11921436 100644
  
  struct patch_text_info {
      void *dst;
-@@ -136,7 +151,11 @@ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
+@@ -136,7 +163,11 @@ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
  
      void *map = set_fixmap_offset(FIX_TEXT_POKE0, phy);
  
@@ -757,7 +794,7 @@ index bfd8aaa4..1a6b0587 100644
  #include <linux/sched.h>
  #include <linux/cred.h>
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index e2a816aa..ba41e504 100644
+index e2a816aa..49a90939 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
 @@ -13,6 +13,7 @@
@@ -768,7 +805,7 @@ index e2a816aa..ba41e504 100644
  #include "hook/setuid_hook.h"
  #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_identity.h"
-@@ -21,30 +22,84 @@
+@@ -21,30 +22,90 @@
  #include "hook/tp_marker.h"
  #include "feature/kernel_umount.h"
  #include "feature/mount_hide.h"
@@ -828,10 +865,12 @@ index e2a816aa..ba41e504 100644
 +
      if (unlikely(is_uid_manager(new_uid))) {
 +        ksu_allow_reboot_seccomp();
++#ifdef CONFIG_KSU_TRACEPOINT_HOOK
          spin_lock_irq(&current->sighand->siglock);
 -        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
          ksu_set_task_tracepoint_flag(current);
          spin_unlock_irq(&current->sighand->siglock);
++#endif
 +#ifdef CONFIG_KSU_SUSFS
 +        susfs_clear_current_proc_no_su();
 +#endif
@@ -847,12 +886,16 @@ index e2a816aa..ba41e504 100644
 -            spin_unlock_irq(&current->sighand->siglock);
 -        }
 +        ksu_allow_reboot_seccomp();
++#ifdef CONFIG_KSU_TRACEPOINT_HOOK
          ksu_set_task_tracepoint_flag(current);
++#endif
 +#ifdef CONFIG_KSU_SUSFS
 +        susfs_clear_current_proc_no_su();
 +#endif
      } else {
++#ifdef CONFIG_KSU_TRACEPOINT_HOOK
          ksu_clear_task_tracepoint_flag_if_needed(current);
++#endif
 +#ifdef CONFIG_KSU_SUSFS
 +        susfs_set_current_proc_no_su();
 +#endif
