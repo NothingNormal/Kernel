@@ -153,14 +153,13 @@ fi
 rm -rf AnyKernel
 
 # ---------------------------------------------------------------------------
-# OriginSU driver. drivers/kernelsu is a symlink to ../KernelSU/kernel, so the
-# driver source is not vendored in this tree. It is cloned here because
-# OriginSU's Kbuild derives KSU_VERSION from `git rev-list --count HEAD` and
-# errors out when ../.git is missing, so a plain copy or a shallow clone will
-# not do: --filter=blob:none keeps the full commit history without the blobs.
+# KazeSU driver (v1.0.1+ main branch with 4.14 manual-hook support).
+# drivers/kernelsu is a symlink to ../KernelSU/kernel, so the driver source is
+# not vendored in this tree. Full history (blobless) is required so Kbuild can
+# derive KSU_VERSION from `git rev-list --count HEAD`.
 # ---------------------------------------------------------------------------
 KSU_REPO="${KSU_REPO:-https://github.com/KazeSU/KazeSU}"
-KSU_REF="${KSU_REF:-62ec6a9dec4876ac99d7c482dd86a6d9fb95c50f}"
+KSU_REF="${KSU_REF:-72fe2308bc20fbb1d3a73c80873f35b604d57e32}"
 if [ ! -e KernelSU/.git ]; then
     rm -rf KernelSU
     git clone --filter=blob:none "$KSU_REPO" KernelSU || { echo " Failed to clone $KSU_REPO"; exit 1; }
@@ -168,37 +167,24 @@ fi
 if ! git -C KernelSU rev-parse --verify --quiet "$KSU_REF^{commit}" >/dev/null; then
     git -C KernelSU fetch --no-tags "$KSU_REPO" "$KSU_REF" || exit 1
 fi
-# CI checks out its own OriginSU pin before calling this script. Re-align to
-# $KSU_REF here so both entry points compile the same driver; otherwise the
-# build silently uses the workflow pin and disagrees with the local default.
+# CI checks out its own KazeSU pin before calling this script. Re-align to
+# $KSU_REF here so both entry points compile the same driver.
 if [ "$(git -C KernelSU rev-parse HEAD)" != "$(git -C KernelSU rev-parse "$KSU_REF^{commit}" 2>/dev/null)" ]; then
-    # Older builds applied a local preinit include fix that is now upstream.
-    # Drop only that exact generated edit before switching revisions.
-    runtime=kernel/runtime/ksud_integration.c
-    git -C KernelSU update-index --no-assume-unchanged -- "$runtime" || exit 1
-    if [ "$(git -C KernelSU rev-parse "HEAD:$runtime")" = e88cfc830617c022f3d4c739f6766402cf6275b9 ] &&
-       [ "$(git -C KernelSU hash-object "$runtime")" = 508955488b552b41c0f5edac6dc795f2b68229ad ] &&
-       git -C KernelSU diff --cached --quiet HEAD -- "$runtime"; then
-        git -C KernelSU checkout-index -f -- "$runtime" || exit 1
-    fi
-    git -C KernelSU checkout -q "$KSU_REF" || { echo " Failed to check out OriginSU $KSU_REF (shallow clone? rm -rf KernelSU)"; exit 1; }
+    git -C KernelSU checkout -q "$KSU_REF" || { echo " Failed to check out KazeSU $KSU_REF (shallow clone? rm -rf KernelSU)"; exit 1; }
 fi
-# 4.14 compat: patch OriginSU for SUSFS inline hooks and Linux 4.14
-if [ -f scripts/originsu-4.14-susfs.patch ]; then
-    if ! git -C KernelSU apply --reverse --check ../scripts/originsu-4.14-susfs.patch 2>/dev/null; then
-        git -C KernelSU apply --check ../scripts/originsu-4.14-susfs.patch || exit 1
-        git -C KernelSU apply ../scripts/originsu-4.14-susfs.patch || exit 1
+# 4.14 compat: patch KazeSU main for Linux 4.14 manual-hook builds
+if [ -f scripts/kazesu-4.14.patch ]; then
+    if ! git -C KernelSU apply --reverse --check ../scripts/kazesu-4.14.patch 2>/dev/null; then
+        git -C KernelSU apply --check ../scripts/kazesu-4.14.patch || exit 1
+        git -C KernelSU apply ../scripts/kazesu-4.14.patch || exit 1
     fi
-    git -C KernelSU update-index --assume-unchanged \
-        kernel/Kbuild kernel/include/klog.h \
-        kernel/feature/selinux_hide.c 2>/dev/null || true
 fi
 if [ ! -e drivers/kernelsu/Kbuild ]; then
     echo "ERROR: drivers/kernelsu is not a usable symlink to ../KernelSU/kernel." >&2
     echo "       Check this tree out on a filesystem with symlink support." >&2
     exit 1
 fi
-echo "OriginSU: $(git -C KernelSU log -1 --format='%h %s') ($(git -C KernelSU rev-list --count HEAD) commits)"
+echo "KazeSU: $(git -C KernelSU log -1 --format='%h %s') ($(git -C KernelSU rev-list --count HEAD) commits)"
 
 make O=out ARCH=arm64 vendor/xiaomi/miatoll_defconfig || { echo " Failed to generate .config"; exit 1; }
 # keep the caller PATH: only the toolchain dir needs to win, and hardcoding

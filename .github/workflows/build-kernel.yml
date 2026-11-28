@@ -47,7 +47,7 @@ permissions:
 
 env:
   NEUTRON_TAG: ${{ github.event.inputs.neutron_tag || '06092026' }}
-  KSU_REF: 62ec6a9dec4876ac99d7c482dd86a6d9fb95c50f
+  KSU_REF: 72fe2308bc20fbb1d3a73c80873f35b604d57e32
   NEUTRON_DIR: /home/runner/neutron-clang
   CCACHE_MAXSIZE: 4G
   CCACHE_COMPRESSLEVEL: 1
@@ -204,15 +204,12 @@ jobs:
           # Kbuild errors out when KernelSU/.git is missing.
           git clone --filter=blob:none https://github.com/KazeSU/KazeSU KernelSU
           git -C KernelSU checkout -q "$KSU_REF"
-          # 4.14 compat: patch OriginSU for SUSFS inline hooks and Linux 4.14
-          if [ -f scripts/originsu-4.14-susfs.patch ]; then
-            git -C KernelSU apply --check ../scripts/originsu-4.14-susfs.patch
-            git -C KernelSU apply ../scripts/originsu-4.14-susfs.patch
-            git -C KernelSU update-index --assume-unchanged \
-              kernel/Kbuild kernel/include/klog.h \
-              kernel/feature/selinux_hide.c 2>/dev/null || true
+          # 4.14 compat: patch KazeSU main for Linux 4.14 manual-hook builds
+          if [ -f scripts/kazesu-4.14.patch ]; then
+            git -C KernelSU apply --check ../scripts/kazesu-4.14.patch
+            git -C KernelSU apply ../scripts/kazesu-4.14.patch
           fi
-          echo "OriginSU: $(git -C KernelSU log -1 --format='%h %s') ($(git -C KernelSU rev-list --count HEAD) commits)"
+          echo "KazeSU: $(git -C KernelSU log -1 --format='%h %s') ($(git -C KernelSU rev-list --count HEAD) commits)"
           echo "KSU_COMMIT=$(git -C KernelSU log -1 --format=%h)" >> "$GITHUB_ENV"
           test -e drivers/kernelsu/Kbuild || {
             echo "::error::drivers/kernelsu is not a usable symlink to ../KernelSU/kernel"

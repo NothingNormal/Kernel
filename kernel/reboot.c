@@ -278,12 +278,14 @@ static DEFINE_MUTEX(reboot_mutex);
  * reboot doesn't sync: do that yourself before calling this.
  */
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 #include <linux/susfs_def.h>
 extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
 #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 extern void susfs_set_priority_uid_filter(void __user **user_info);
 #endif
+#elif defined(CONFIG_KSU_MANUAL_HOOK)
+extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
 #endif
 
 SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
@@ -293,7 +295,7 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 	char buffer[256];
 	int ret = 0;
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 	/*
 	 * LazyExec: a real reboot (LINUX_REBOOT_MAGIC1) never goes to KernelSU,
 	 * so the early return below can only swallow KernelSU's own supercalls.
@@ -314,6 +316,10 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 	}
 	return ret;
 orig_flow:
+#elif defined(CONFIG_KSU_MANUAL_HOOK)
+	if (magic1 != LINUX_REBOOT_MAGIC1 &&
+	    !ksu_handle_sys_reboot(magic1, magic2, cmd, &arg))
+		return 0;
 #endif
 
 	/* We only trust the superuser with rebooting the system. */

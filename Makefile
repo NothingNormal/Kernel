@@ -26,6 +26,7 @@ export LC_COLLATE LC_NUMERIC
 
 # Avoid interference with shell env settings
 unexport GREP_OPTIONS
+unexport BASH_ENV
 
 # We are using a recursive build, so we need to do a little thinking
 # to get the ordering right.
@@ -1328,6 +1329,11 @@ $(sort $(vmlinux-deps)): $(vmlinux-dirs) ;
 PHONY += $(vmlinux-dirs)
 $(vmlinux-dirs): prepare scripts
 	$(Q)$(MAKE) $(build)=$@ need-builtin=1
+
+ifdef CONFIG_KSU
+# drivers/kernelsu/selinux/*.o include generated $(objtree)/security/selinux/flask.h
+drivers: security
+endif
 
 define filechk_kernel.release
 	echo "$(KERNELVERSION)$$($(CONFIG_SHELL) $(srctree)/scripts/setlocalversion $(srctree))"

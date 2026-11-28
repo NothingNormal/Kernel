@@ -833,19 +833,19 @@ CONFIG_UTS_NS=y
 
 # Required by PSTORE_FTRACE
 
-# OriginSU (SUSFS inline hook mode). In drivers/kernelsu/Kconfig the hooking
-# method is a choice with three entries, and CONFIG_KSU_SUSFS is one of them:
-# setting it is what selects the inline hook, so CONFIG_KSU_MANUAL_HOOK and
-# CONFIG_KSU_TRACEPOINT_HOOK must stay unset (tracepoint is GKI2-only).
-# KPROBES likewise stays off: the hooks are explicit call sites in fs/exec.c,
-# fs/open.c, fs/stat.c, fs/read_write.c, kernel/sys.c, kernel/reboot.c and
-# drivers/input/input.c, guarded by CONFIG_KSU_SUSFS.
+# KazeSU v1.0.1+ (manual-hook mode on Linux 4.14) + full SUSFS v2.4.0 addon.
+# Uses explicit manual hooks in fs/exec.c, fs/open.c, fs/stat.c,
+# kernel/reboot.c and drivers/input/input.c plus built-in LSM hooks for
+# setresuid/init.rc/inode_rename. KPROBES stays off.
 CONFIG_KSU=y
+CONFIG_KSU_MANUAL_HOOK=y
+CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+# CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK is not set
+CONFIG_KSU_MANUAL_SU=y
+CONFIG_KSU_STEALTH=y
 # CONFIG_KPM is not set
-# SUSFS v2.3.0 kernel-side addon. Same set as the sibling branch: every
-# feature is stated explicitly rather than inherited from the Kconfig
-# defaults, so what ships is visible here and survives savedefconfig.
-# OriginSU's SUSFS menu has no TRY_UMOUNT or SUS_MEMFD options.
+# SUSFS v2.4.0 kernel-side hiding addon wired to KazeSU v1.0.1+ supercall.
 CONFIG_KSU_SUSFS=y
 CONFIG_KSU_SUSFS_SUS_PATH=y
 CONFIG_KSU_SUSFS_SUS_MOUNT=y

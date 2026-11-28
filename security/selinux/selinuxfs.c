@@ -42,7 +42,7 @@
 #include "objsec.h"
 #include "conditional.h"
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 /* 4.14: status_page/status_lock live in selinux_state.ss (struct selinux_ss), not in struct selinux_state */
 #include "ss/services.h"
 
@@ -243,7 +243,7 @@ static int sel_open_handle_status(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
 	void *data;
@@ -302,7 +302,7 @@ static int sel_mmap_handle_status(struct file *filp,
 
 /* not static: BakaSU looks it up when KALLSYMS_ALL is off */
 const struct file_operations sel_handle_status_ops = {
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 	.open		= my_sel_open_handle_status,
 #else
 	.open		= sel_open_handle_status,
@@ -682,7 +682,7 @@ out:
 	return length;
 }
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 static ssize_t handle_sel_write_context(struct file *file, char *buf, size_t size)
 {
 	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running)))
@@ -831,14 +831,14 @@ static ssize_t sel_write_create(struct file *file, char *buf, size_t size);
 static ssize_t sel_write_relabel(struct file *file, char *buf, size_t size);
 static ssize_t sel_write_user(struct file *file, char *buf, size_t size);
 static ssize_t sel_write_member(struct file *file, char *buf, size_t size);
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size);
 static ssize_t handle_sel_write_context(struct file *file, char *buf, size_t size);
 #endif // #ifdef CONFIG_KSU_SUSFS
 
 /* not static: BakaSU looks it up when KALLSYMS_ALL is off */
 ssize_t (*write_op[])(struct file *, char *, size_t) = {
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 	[SEL_ACCESS] = handle_sel_write_access,
 #else
 	[SEL_ACCESS] = sel_write_access,
@@ -847,7 +847,7 @@ ssize_t (*write_op[])(struct file *, char *, size_t) = {
 	[SEL_RELABEL] = sel_write_relabel,
 	[SEL_USER] = sel_write_user,
 	[SEL_MEMBER] = sel_write_member,
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 	[SEL_CONTEXT] = handle_sel_write_context,
 #else
 	[SEL_CONTEXT] = sel_write_context,
@@ -939,7 +939,7 @@ out:
 	return length;
 }
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size)
 {
 	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running)))
