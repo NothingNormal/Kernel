@@ -1,8 +1,16 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index e6905793..115bff1d 100644
+index e6905793..f72ea5f4 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
-@@ -275,11 +275,17 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
+@@ -90,6 +90,7 @@ kernelsu-objs += extension/cpu_spoof.o
+ kernelsu-objs += extension/umount_paths.o
+ kernelsu-objs += extension/susfs_extension.o
+ kernelsu-objs += extension/version_spoof.o
++kernelsu-objs += extension/hideapps.o
+ 
+ kernelsu-objs += runtime/boot_event.o
+ kernelsu-objs += runtime/ksud_integration.o
+@@ -275,11 +276,17 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
  $(shell cd $(KSU_SRC) 2>/dev/null && [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow 2>/dev/null)
  
  RELEASE_API_BASE := https://git.zako.shirkneko.top:20004/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)
@@ -93,20 +101,21 @@ index d18860f1..8ab1ba36 100644
 +
  endmenu
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 724fe575..6aa44e5c 100644
+index 724fe575..356b4895 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -37,6 +37,9 @@
+@@ -37,6 +37,10 @@
  #include "infra/symbol_resolver.h"
  #include "preinit/preinit.h"
  #include "extension/extension.h"
++#include "extension/hideapps.h"
 +#ifdef CONFIG_KSU_SUSFS
 +#include <linux/susfs.h>
 +#endif
  
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
  #include <asm/cpufeature.h>
-@@ -195,6 +198,9 @@ int __init kernelsu_init(void)
+@@ -195,6 +199,9 @@ int __init kernelsu_init(void)
  #ifdef CONFIG_KSU_MANUAL_HOOK
      ksu_lsm_hook_built_in_init();
  #endif
@@ -116,7 +125,15 @@ index 724fe575..6aa44e5c 100644
  
      ksu_feature_init();
      ksu_sulog_init();
-@@ -312,6 +318,6 @@ MODULE_AUTHOR("weishu");
+@@ -224,6 +231,7 @@ int __init kernelsu_init(void)
+         ksu_allowlist_init();
+         ksu_load_allow_list();
+         ksu_dynamic_manager_load();
++        ksu_hideapps_load();
+ 
+         ksu_hook_backend_init();
+ 
+@@ -312,6 +320,6 @@ MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
  MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
@@ -191,6 +208,1303 @@ index 9dcc1b37..be9c65be 100644
              }
          }
      }
+diff --git a/kernel/extension/extension.c b/kernel/extension/extension.c
+index fa13bed0..1d65758d 100644
+--- a/kernel/extension/extension.c
++++ b/kernel/extension/extension.c
+@@ -25,6 +25,7 @@
+ #include "dynamic_manager.h"
+ #include "susfs_extension.h"
+ #include "version_spoof.h"
++#include "hideapps.h"
+ #include "klog.h" // IWYU pragma: keep
+ 
+ static const struct ksu_extension_handler *extension_handlers[KSU_EXTENSION_MAX];
+@@ -38,6 +39,7 @@ static const char *const extension_names[KSU_EXTENSION_MAX] = {
+     [KSU_EXTENSION_DYNAMIC_MANAGER] = "dynamic_manager",
+     [KSU_EXTENSION_SUSFS] = "susfs",
+     [KSU_EXTENSION_VERSION_SPOOF] = "version_spoof",
++    [KSU_EXTENSION_HIDEAPPS] = "hideapps",
+ };
+ 
+ /*
+@@ -583,6 +585,15 @@ void __init ksu_extension_register_all(void)
+         .wipe = ksu_extension_version_spoof_wipe,
+     };
+ 
++    static const struct ksu_extension_handler hideapps_handler = {
++        .extension_id = KSU_EXTENSION_HIDEAPPS,
++        .name = "hideapps",
++        .caps = KSU_EXTENSION_FLAG_STICKY | KSU_EXTENSION_FLAG_PERSIST,
++        .ops = &ksu_extension_hideapps_ops,
++        .io_handler = ksu_extension_hideapps_io,
++        .wipe = ksu_extension_hideapps_wipe,
++    };
++
+     if (ksu_register_extension_handler(&kpm_handler))
+         pr_err("extension: failed to register kpm\n");
+     if (ksu_register_extension_handler(&cpu_spoof_handler))
+@@ -595,6 +606,8 @@ void __init ksu_extension_register_all(void)
+         pr_err("extension: failed to register susfs\n");
+     if (ksu_register_extension_handler(&version_spoof_handler))
+         pr_err("extension: failed to register version_spoof\n");
++    if (ksu_register_extension_handler(&hideapps_handler))
++        pr_err("extension: failed to register hideapps\n");
+ 
+     /* Publish: any future ksu_extension_apply_forced() is now safe.
+      * The release-store pairs with the acquire-load in
+@@ -607,6 +620,7 @@ void __init ksu_extension_register_all(void)
+ 
+ void __exit ksu_extension_exit(void)
+ {
++    ksu_hideapps_exit();
+     mutex_lock(&extension_mutex);
+     memset(extension_handlers, 0, sizeof(extension_handlers));
+     mutex_unlock(&extension_mutex);
+diff --git a/kernel/extension/hideapps.c b/kernel/extension/hideapps.c
+new file mode 100644
+index 00000000..9604aef9
+--- /dev/null
++++ b/kernel/extension/hideapps.c
+@@ -0,0 +1,1200 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Hideapps SU extension.
++ *
++ * Provides per-app comprehensive, persistent stock-kernel isolation for apps
++ * placed in the Hideapps SU list:
++ *   - Persists package names, enabled state, and protection flags to
++ *     /data/adb/ksu/.hideapps directly from the kernel (loaded on post-fs-data).
++ *   - Re-resolves package -> appid mappings automatically on every packages.list
++ *     change via track_throne() so reinstalls/updates never lose protection.
++ *   - Publishes lockless RCU bitmaps (appids 10000..19999) + manager UID
++ *     snapshots gated by a static key (zero overhead when empty/disabled).
++ *   - Synchronizes TIF_KSU_HIDEAPP / TIF_PROC_UMOUNTED / TIF_PROC_NO_SU /
++ *     TIF_KSU_DISABLE_ESCAPE_WITH_ROOT across live tasks immediately.
++ *   - Marks KSU/SUSFS/Zygisk and manager VFS paths with AS_FLAGS_KSU_HIDEAPP_PATH
++ *     so hidden apps receive -ENOENT (stock behavior) instead of -EACCES.
++ */
++#include <linux/bitmap.h>
++#include <linux/cred.h>
++#include <linux/ctype.h>
++#include <linux/errno.h>
++#include <linux/fcntl.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/jump_label.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/namei.h>
++#include <linux/path.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/thread_info.h>
++#include <linux/types.h>
++#include <linux/uaccess.h>
++#include <linux/version.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_def.h>
++#endif
++
++#include "compat/kernel_compat.h"
++#include "extension/hideapps.h"
++#include "extension/dynamic_manager.h"
++#include "klog.h" // IWYU pragma: keep
++#include "ksu.h"
++#include "manager/apk_sign.h"
++#include "manager/manager_identity.h"
++#include "manager/throne_tracker.h"
++#include "policy/allowlist.h"
++#include "policy/app_profile.h"
++#include "selinux/selinux.h"
++
++#define KSU_HIDEAPPS_FILE "/data/adb/ksu/.hideapps"
++#define KSU_HIDEAPPS_PACKAGES_LIST "/data/system/packages.list"
++#define KSU_HIDEAPPS_MAGIC 0x4B534841U /* 'KSHA' */
++#define KSU_HIDEAPPS_VERSION 1U
++#define KSU_HIDEAPPS_MAX_ENTRIES 1024U
++#define KSU_HIDEAPPS_MAX_IO_BUF (64U * 1024U)
++#define KSU_HIDEAPPS_APPID_COUNT (LAST_APPLICATION_UID - FIRST_APPLICATION_UID + 1)
++#define KSU_HIDEAPPS_MAX_MGR_PKGS 32U
++#define KSU_HIDEAPPS_DATA_PATH_LEN 384
++
++#ifndef TIF_KSU_HIDEAPP
++#define TIF_KSU_HIDEAPP 36
++#endif
++
++#ifndef AS_FLAGS_KSU_HIDEAPP_PATH
++#define AS_FLAGS_KSU_HIDEAPP_PATH 40
++#endif
++
++struct ksu_hideapps_file_hdr {
++    __u32 magic;
++    __u32 version;
++    __u32 enabled;
++    __u32 flags;
++    __u32 count;
++};
++
++struct ksu_hideapp_entry {
++    struct list_head list;
++    char package[KSU_MAX_PACKAGE_NAME];
++    uid_t appid; /* KSU_INVALID_APPID when not currently installed */
++};
++
++struct ksu_hideapp_bitmap {
++    struct rcu_head rcu;
++    unsigned long bits[BITS_TO_LONGS(KSU_HIDEAPPS_APPID_COUNT)];
++};
++
++struct ksu_hideapp_mgr_uids {
++    struct rcu_head rcu;
++    u32 count;
++    uid_t appids[KSU_HIDEAPPS_MAX_MGR_PKGS];
++};
++
++static DEFINE_STATIC_KEY_FALSE(ksu_hideapps_active_key);
++static DEFINE_MUTEX(ksu_hideapps_mutex);
++static DEFINE_MUTEX(ksu_hideapps_mgr_pkg_mutex);
++
++static LIST_HEAD(ksu_hideapps_list);
++static u32 ksu_hideapps_count;
++static bool ksu_hideapps_enabled = true;
++static u32 ksu_hideapps_flags = KSU_HIDEAPP_FLAGS_DEFAULT;
++
++static struct ksu_hideapp_bitmap __rcu *ksu_hideapps_bitmap;
++static struct ksu_hideapp_mgr_uids __rcu *ksu_hideapps_mgr_uids;
++
++static char ksu_hideapps_mgr_pkgs[KSU_HIDEAPPS_MAX_MGR_PKGS][KSU_MAX_PACKAGE_NAME];
++static u32 ksu_hideapps_mgr_pkg_count;
++
++static void ksu_hideapps_vfs_work_fn(struct work_struct *work);
++static void ksu_hideapps_persist_work_fn(struct work_struct *work);
++static DECLARE_WORK(ksu_hideapps_vfs_work, ksu_hideapps_vfs_work_fn);
++static DECLARE_WORK(ksu_hideapps_persist_work, ksu_hideapps_persist_work_fn);
++
++static bool ksu_hideapp_package_valid(const char *pkg)
++{
++    size_t len;
++    size_t i;
++
++    if (!pkg)
++        return false;
++    len = strnlen(pkg, KSU_MAX_PACKAGE_NAME);
++    if (len == 0 || len >= KSU_MAX_PACKAGE_NAME)
++        return false;
++    if (!isalpha((unsigned char)pkg[0]))
++        return false;
++    for (i = 0; i < len; i++) {
++        unsigned char c = (unsigned char)pkg[i];
++        if (!isalnum(c) && c != '_' && c != '.')
++            return false;
++    }
++    return true;
++}
++
++static bool ksu_hideapp_is_protected_manager_pkg(const char *pkg)
++{
++    u32 i;
++    bool match = false;
++
++    if (!pkg)
++        return false;
++    if (!strcmp(pkg, KSU_PACKAGE_NAME))
++        return true;
++
++    mutex_lock(&ksu_hideapps_mgr_pkg_mutex);
++    for (i = 0; i < ksu_hideapps_mgr_pkg_count; i++) {
++        if (!strcmp(ksu_hideapps_mgr_pkgs[i], pkg)) {
++            match = true;
++            break;
++        }
++    }
++    mutex_unlock(&ksu_hideapps_mgr_pkg_mutex);
++    return match;
++}
++
++/* Lockless RCU check: safe under tasklist_lock and atomic contexts */
++bool ksu_hideapps_is_manager_uid(uid_t uid)
++{
++    struct ksu_hideapp_mgr_uids *mgrs;
++    uid_t appid;
++    u32 i;
++    bool found = false;
++
++    if (uid < FIRST_APPLICATION_UID)
++        return false;
++
++    appid = uid % PER_USER_RANGE;
++    if (ksu_is_manager_appid_valid() && ksu_get_manager_appid() == appid)
++        return true;
++
++    rcu_read_lock();
++    mgrs = rcu_dereference(ksu_hideapps_mgr_uids);
++    if (mgrs) {
++        for (i = 0; i < mgrs->count; i++) {
++            if (mgrs->appids[i] == appid) {
++                found = true;
++                break;
++            }
++        }
++    }
++    rcu_read_unlock();
++    return found;
++}
++
++bool ksu_hideapps_is_uid_hidden(uid_t uid)
++{
++    struct ksu_hideapp_bitmap *bm;
++    uid_t appid;
++    bool hidden = false;
++
++    if (!static_branch_unlikely(&ksu_hideapps_active_key))
++        return false;
++
++    if (uid < FIRST_APPLICATION_UID)
++        return false;
++
++    if (unlikely(ksu_hideapps_is_manager_uid(uid)))
++        return false;
++
++    if (is_isolated_process(uid))
++        return !!(READ_ONCE(ksu_hideapps_flags) & KSU_HIDEAPP_FLAG_COVER_ISOLATED);
++
++    if (!is_appuid(uid))
++        return false;
++
++    appid = uid % PER_USER_RANGE;
++
++    rcu_read_lock();
++    bm = rcu_dereference(ksu_hideapps_bitmap);
++    if (bm)
++        hidden = test_bit(appid - FIRST_APPLICATION_UID, bm->bits);
++    rcu_read_unlock();
++
++    return hidden;
++}
++
++bool ksu_hideapps_is_current_hidden(u32 flag)
++{
++    if (!static_branch_unlikely(&ksu_hideapps_active_key))
++        return false;
++
++    if (flag && !(READ_ONCE(ksu_hideapps_flags) & flag))
++        return false;
++
++    if (unlikely(test_thread_flag(TIF_KSU_HIDEAPP)))
++        return true;
++
++    return ksu_hideapps_is_uid_hidden(current_uid().val);
++}
++
++bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task)
++{
++    const struct cred *cred;
++    uid_t uid;
++    bool ksu_dom;
++
++    if (!task)
++        return false;
++
++    rcu_read_lock();
++    cred = __task_cred(task);
++    uid = cred->uid.val;
++    ksu_dom = is_task_ksu_domain(cred);
++    rcu_read_unlock();
++
++    if (ksu_dom)
++        return true;
++    return ksu_hideapps_is_manager_uid(uid);
++}
++
++static void ksu_hideapps_update_static_key_locked(void)
++{
++    bool want_active = ksu_hideapps_enabled && ksu_hideapps_count > 0;
++
++    if (want_active) {
++        if (!static_key_enabled(&ksu_hideapps_active_key))
++            static_branch_enable(&ksu_hideapps_active_key);
++    } else {
++        if (static_key_enabled(&ksu_hideapps_active_key))
++            static_branch_disable(&ksu_hideapps_active_key);
++    }
++}
++
++static void ksu_hideapps_publish_bitmap_locked(void)
++{
++    struct ksu_hideapp_bitmap *new_bm, *old_bm;
++    struct ksu_hideapp_entry *entry;
++
++    new_bm = kzalloc(sizeof(*new_bm), GFP_KERNEL);
++    if (!new_bm) {
++        pr_err("hideapps: failed to allocate bitmap\n");
++        return;
++    }
++
++    list_for_each_entry (entry, &ksu_hideapps_list, list) {
++        uid_t appid = entry->appid;
++
++        if (appid == KSU_INVALID_APPID)
++            continue;
++        if (appid < FIRST_APPLICATION_UID || appid > LAST_APPLICATION_UID)
++            continue;
++        if (unlikely(is_uid_manager(appid)))
++            continue;
++        set_bit(appid - FIRST_APPLICATION_UID, new_bm->bits);
++    }
++
++    old_bm = rcu_dereference_protected(ksu_hideapps_bitmap, lockdep_is_held(&ksu_hideapps_mutex));
++    rcu_assign_pointer(ksu_hideapps_bitmap, new_bm);
++    if (old_bm)
++        kfree_rcu(old_bm, rcu);
++
++    ksu_hideapps_update_static_key_locked();
++}
++
++static void ksu_hideapps_sync_running_tasks(void)
++{
++    struct task_struct *p, *t;
++    bool active = static_key_enabled(&ksu_hideapps_active_key);
++
++    rcu_read_lock();
++    for_each_process_thread (p, t) {
++        uid_t uid = __task_cred(t)->uid.val;
++        bool hidden = active && ksu_hideapps_is_uid_hidden(uid);
++
++        if (hidden) {
++            set_tsk_thread_flag(t, TIF_KSU_HIDEAPP);
++            set_tsk_thread_flag(t, TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
++#ifdef CONFIG_KSU_SUSFS
++            set_tsk_thread_flag(t, TIF_PROC_NO_SU);
++            set_tsk_thread_flag(t, TIF_PROC_UMOUNTED);
++#endif
++        } else if (test_tsk_thread_flag(t, TIF_KSU_HIDEAPP)) {
++            clear_tsk_thread_flag(t, TIF_KSU_HIDEAPP);
++            clear_tsk_thread_flag(t, TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
++#ifdef CONFIG_KSU_SUSFS
++            if (is_uid_manager(uid) || __ksu_is_allow_uid(uid))
++                clear_tsk_thread_flag(t, TIF_PROC_NO_SU);
++#endif
++        }
++    }
++    rcu_read_unlock();
++}
++
++static void ksu_hideapps_update_mgr_snapshot_from_uids(struct list_head *uid_list)
++{
++    struct ksu_hideapp_mgr_uids *new_mgrs, *old_mgrs;
++    struct uid_data *np;
++    u32 i;
++
++    new_mgrs = kzalloc(sizeof(*new_mgrs), GFP_KERNEL);
++    if (!new_mgrs)
++        return;
++
++    mutex_lock(&ksu_hideapps_mgr_pkg_mutex);
++    ksu_hideapps_mgr_pkg_count = 0;
++
++    /* Always track the canonical KSU_PACKAGE_NAME */
++    strscpy(ksu_hideapps_mgr_pkgs[ksu_hideapps_mgr_pkg_count++], KSU_PACKAGE_NAME, KSU_MAX_PACKAGE_NAME);
++
++    if (ksu_is_manager_appid_valid()) {
++        new_mgrs->appids[new_mgrs->count++] = ksu_get_manager_appid();
++    }
++
++    if (uid_list) {
++        list_for_each_entry (np, uid_list, list) {
++            uid_t appid = np->uid % PER_USER_RANGE;
++            bool is_mgr = is_uid_manager(np->uid);
++
++            if (!is_mgr && strcmp(np->package, KSU_PACKAGE_NAME) != 0)
++                continue;
++
++            if (is_mgr && new_mgrs->count < KSU_HIDEAPPS_MAX_MGR_PKGS) {
++                bool dup_uid = false;
++                for (i = 0; i < new_mgrs->count; i++) {
++                    if (new_mgrs->appids[i] == appid) {
++                        dup_uid = true;
++                        break;
++                    }
++                }
++                if (!dup_uid)
++                    new_mgrs->appids[new_mgrs->count++] = appid;
++            }
++
++            if (ksu_hideapps_mgr_pkg_count < KSU_HIDEAPPS_MAX_MGR_PKGS) {
++                bool dup_pkg = false;
++                for (i = 0; i < ksu_hideapps_mgr_pkg_count; i++) {
++                    if (!strcmp(ksu_hideapps_mgr_pkgs[i], np->package)) {
++                        dup_pkg = true;
++                        break;
++                    }
++                }
++                if (!dup_pkg)
++                    strscpy(ksu_hideapps_mgr_pkgs[ksu_hideapps_mgr_pkg_count++], np->package, KSU_MAX_PACKAGE_NAME);
++            }
++        }
++    }
++
++    old_mgrs = rcu_dereference_protected(ksu_hideapps_mgr_uids, lockdep_is_held(&ksu_hideapps_mgr_pkg_mutex));
++    rcu_assign_pointer(ksu_hideapps_mgr_uids, new_mgrs);
++    mutex_unlock(&ksu_hideapps_mgr_pkg_mutex);
++
++    if (old_mgrs)
++        kfree_rcu(old_mgrs, rcu);
++}
++
++static void ksu_hideapps_resolve_from_uid_list_locked(struct list_head *uid_list)
++{
++    struct ksu_hideapp_entry *entry;
++    struct uid_data *np;
++
++    list_for_each_entry (entry, &ksu_hideapps_list, list) {
++        entry->appid = KSU_INVALID_APPID;
++        list_for_each_entry (np, uid_list, list) {
++            if (!strcmp(entry->package, np->package)) {
++                entry->appid = np->uid % PER_USER_RANGE;
++                break;
++            }
++        }
++    }
++}
++
++static int ksu_hideapps_read_packages_list(struct list_head *uid_list)
++{
++    const struct cred *saved;
++    struct file *fp;
++    char chr = 0;
++    loff_t pos = 0;
++    loff_t line_start = 0;
++    char buf[KSU_MAX_PACKAGE_NAME];
++
++    if (!ksu_cred)
++        return -ENOENT;
++
++    saved = override_creds(ksu_cred);
++    fp = filp_open(KSU_HIDEAPPS_PACKAGES_LIST, O_RDONLY, 0);
++    if (IS_ERR(fp)) {
++        int err = PTR_ERR(fp);
++        revert_creds(saved);
++        return err;
++    }
++
++    for (;;) {
++        ssize_t count = ksu_kernel_read_compat(fp, &chr, sizeof(chr), &pos);
++        if (count != sizeof(chr))
++            break;
++        if (chr != '\n')
++            continue;
++
++        count = ksu_kernel_read_compat(fp, buf, sizeof(buf) - 1, &line_start);
++        if (count <= 0)
++            break;
++        buf[count] = '\0';
++        line_start = pos;
++
++        {
++            char *tmp = buf;
++            char *package = strsep(&tmp, " ");
++            char *uid_str = strsep(&tmp, " ");
++            u32 uid_val;
++            struct uid_data *data;
++
++            if (!package || !uid_str)
++                continue;
++            if (kstrtou32(uid_str, 10, &uid_val))
++                continue;
++
++            data = kzalloc(sizeof(*data), GFP_KERNEL);
++            if (!data)
++                break;
++            data->uid = uid_val;
++            strscpy(data->package, package, sizeof(data->package));
++            list_add_tail(&data->list, uid_list);
++        }
++    }
++
++    filp_close(fp, NULL);
++    revert_creds(saved);
++    return 0;
++}
++
++static void ksu_hideapps_free_uid_list(struct list_head *uid_list)
++{
++    struct uid_data *np, *n;
++
++    list_for_each_entry_safe (np, n, uid_list, list) {
++        list_del(&np->list);
++        kfree(np);
++    }
++}
++
++static void ksu_hideapps_resolve_uids_locked(void)
++{
++    LIST_HEAD(uid_list);
++
++    if (ksu_hideapps_read_packages_list(&uid_list) == 0) {
++        ksu_hideapps_update_mgr_snapshot_from_uids(&uid_list);
++        ksu_hideapps_resolve_from_uid_list_locked(&uid_list);
++        ksu_hideapps_free_uid_list(&uid_list);
++    } else {
++        ksu_hideapps_update_mgr_snapshot_from_uids(NULL);
++    }
++}
++
++/* -------------------------------------------------------------------------
++ * Automatic VFS inode marking (AS_FLAGS_KSU_HIDEAPP_PATH)
++ * ------------------------------------------------------------------------- */
++
++static void ksu_hideapps_mark_path_inode(const char *pathname)
++{
++    struct path path;
++    struct inode *inode;
++
++    if (!pathname || !pathname[0])
++        return;
++
++    if (kern_path(pathname, 0, &path))
++        return;
++
++    inode = d_backing_inode(path.dentry);
++    if (inode && inode->i_mapping &&
++        !test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &inode->i_mapping->flags)) {
++        set_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &inode->i_mapping->flags);
++    }
++    path_put(&path);
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
++#define HIDEAPPS_FILLDIR_RET bool
++#define HIDEAPPS_FILLDIR_CONT true
++#else
++#define HIDEAPPS_FILLDIR_RET int
++#define HIDEAPPS_FILLDIR_CONT 0
++#endif
++
++struct hideapps_app_scan_ctx {
++    struct dir_context ctx;
++    const char *parent_dir;
++    char (*mgr_pkgs)[KSU_MAX_PACKAGE_NAME];
++    u32 mgr_pkg_count;
++    int depth;
++    u32 child_count;
++    bool matched_mgr;
++};
++
++static bool ksu_hideapps_pkg_in_list(const char *pkg, char (*list)[KSU_MAX_PACKAGE_NAME], u32 count)
++{
++    u32 i;
++
++    for (i = 0; i < count; i++) {
++        if (!strcmp(pkg, list[i]))
++            return true;
++    }
++    return false;
++}
++
++static void ksu_hideapps_scan_data_app_dir(const char *dir_path, int depth,
++                                       char (*mgr_pkgs)[KSU_MAX_PACKAGE_NAME], u32 mgr_pkg_count);
++
++static HIDEAPPS_FILLDIR_RET ksu_hideapps_app_dir_actor(struct dir_context *ctx, const char *name,
++                                                   int namelen, loff_t off, u64 ino, unsigned int d_type)
++{
++    struct hideapps_app_scan_ctx *scan = container_of(ctx, struct hideapps_app_scan_ctx, ctx);
++    char sub_path[KSU_HIDEAPPS_DATA_PATH_LEN];
++    char pkg[KSU_MAX_PACKAGE_NAME];
++
++    if ((namelen == 1 && name[0] == '.') || (namelen == 2 && name[0] == '.' && name[1] == '.'))
++        return HIDEAPPS_FILLDIR_CONT;
++
++    scan->child_count++;
++
++    if (d_type != DT_DIR && d_type != DT_UNKNOWN)
++        return HIDEAPPS_FILLDIR_CONT;
++
++    if (snprintf(sub_path, sizeof(sub_path), "%s/%.*s", scan->parent_dir, namelen, name) >= (int)sizeof(sub_path))
++        return HIDEAPPS_FILLDIR_CONT;
++
++    if (get_pkg_from_apk_dir_path(pkg, sub_path) >= 0 &&
++        ksu_hideapps_pkg_in_list(pkg, scan->mgr_pkgs, scan->mgr_pkg_count)) {
++        ksu_hideapps_mark_path_inode(sub_path);
++        scan->matched_mgr = true;
++        return HIDEAPPS_FILLDIR_CONT;
++    }
++
++    if (scan->depth > 0 && namelen >= 2 && name[0] == '~' && name[1] == '~') {
++        ksu_hideapps_scan_data_app_dir(sub_path, scan->depth - 1, scan->mgr_pkgs, scan->mgr_pkg_count);
++    }
++
++    return HIDEAPPS_FILLDIR_CONT;
++}
++
++static void ksu_hideapps_scan_data_app_dir(const char *dir_path, int depth,
++                                       char (*mgr_pkgs)[KSU_MAX_PACKAGE_NAME], u32 mgr_pkg_count)
++{
++    struct file *file;
++    struct hideapps_app_scan_ctx scan = {
++        .ctx.actor = ksu_hideapps_app_dir_actor,
++        .parent_dir = dir_path,
++        .mgr_pkgs = mgr_pkgs,
++        .mgr_pkg_count = mgr_pkg_count,
++        .depth = depth,
++        .child_count = 0,
++        .matched_mgr = false,
++    };
++
++    file = ksu_filp_open_nonotify(dir_path, O_RDONLY | O_NOFOLLOW | O_NOATIME | O_DIRECTORY);
++    if (IS_ERR(file))
++        return;
++
++    iterate_dir(file, &scan.ctx);
++    filp_close(file, NULL);
++
++    /*
++     * On Android 11+, /data/app/~~random==/ is a single-package container.
++     * Hide the container directory itself when it only holds a manager package
++     * so directory listings of /data/app cannot expose it either.
++     */
++    if (scan.matched_mgr && scan.child_count == 1 && strncmp(dir_path, "/data/app/~~", 12) == 0) {
++        ksu_hideapps_mark_path_inode(dir_path);
++    }
++}
++
++void ksu_hideapps_refresh_vfs_marks(void)
++{
++    static const char *const static_paths[] = {
++        "/data/adb",
++        "/data/system/kazezygisk",
++        "/data/system/nyazygisk",
++        "/metadata/vold/ksu",
++        "/metadata/watchdog/ksu",
++        "/metadata/ksu",
++        "/debug_ramdisk/su",
++        "/debug_ramdisk/.magisk",
++    };
++    const struct cred *saved;
++    char (*mgr_pkgs)[KSU_MAX_PACKAGE_NAME];
++    u32 mgr_count = 0;
++    u32 i;
++    char path_buf[KSU_HIDEAPPS_DATA_PATH_LEN];
++
++    if (!ksu_cred || !static_key_enabled(&ksu_hideapps_active_key))
++        return;
++    if (!(READ_ONCE(ksu_hideapps_flags) & KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE))
++        return;
++
++    mgr_pkgs = kcalloc(KSU_HIDEAPPS_MAX_MGR_PKGS, sizeof(*mgr_pkgs), GFP_KERNEL);
++    if (!mgr_pkgs)
++        return;
++
++    mutex_lock(&ksu_hideapps_mgr_pkg_mutex);
++    mgr_count = ksu_hideapps_mgr_pkg_count;
++    if (mgr_count > KSU_HIDEAPPS_MAX_MGR_PKGS)
++        mgr_count = KSU_HIDEAPPS_MAX_MGR_PKGS;
++    if (mgr_count > 0)
++        memcpy(mgr_pkgs, ksu_hideapps_mgr_pkgs, mgr_count * sizeof(*mgr_pkgs));
++    mutex_unlock(&ksu_hideapps_mgr_pkg_mutex);
++
++    if (mgr_count == 0) {
++        strscpy(mgr_pkgs[0], KSU_PACKAGE_NAME, KSU_MAX_PACKAGE_NAME);
++        mgr_count = 1;
++    }
++
++    saved = override_creds(ksu_cred);
++
++    for (i = 0; i < ARRAY_SIZE(static_paths); i++)
++        ksu_hideapps_mark_path_inode(static_paths[i]);
++
++    for (i = 0; i < mgr_count; i++) {
++        const char *pkg = mgr_pkgs[i];
++
++        if (!pkg[0])
++            continue;
++        snprintf(path_buf, sizeof(path_buf), "/data/data/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++        snprintf(path_buf, sizeof(path_buf), "/data/user/0/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++        snprintf(path_buf, sizeof(path_buf), "/data/user_de/0/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++        snprintf(path_buf, sizeof(path_buf), "/data/media/0/Android/data/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++        snprintf(path_buf, sizeof(path_buf), "/data/media/0/Android/obb/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++        snprintf(path_buf, sizeof(path_buf), "/sdcard/Android/data/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++        snprintf(path_buf, sizeof(path_buf), "/sdcard/Android/obb/%s", pkg);
++        ksu_hideapps_mark_path_inode(path_buf);
++    }
++
++    ksu_hideapps_scan_data_app_dir("/data/app", 1, mgr_pkgs, mgr_count);
++
++    revert_creds(saved);
++    kfree(mgr_pkgs);
++}
++
++static void ksu_hideapps_vfs_work_fn(struct work_struct *work)
++{
++    ksu_hideapps_refresh_vfs_marks();
++}
++
++void ksu_hideapps_schedule_vfs_refresh(void)
++{
++    if (!static_key_enabled(&ksu_hideapps_active_key))
++        return;
++    if (!work_pending(&ksu_hideapps_vfs_work))
++        schedule_work(&ksu_hideapps_vfs_work);
++}
++
++/* -------------------------------------------------------------------------
++ * Persistent storage: /data/adb/ksu/.hideapps
++ * ------------------------------------------------------------------------- */
++
++static void ksu_hideapps_persist_work_fn(struct work_struct *work)
++{
++    struct ksu_hideapps_file_hdr hdr;
++    struct ksu_hideapp_entry *entry;
++    const struct cred *saved;
++    struct file *fp;
++    loff_t off = 0;
++    char *snapshot = NULL;
++    size_t snap_len = 0, snap_cap = 0;
++
++    if (!ksu_cred)
++        return;
++
++    mutex_lock(&ksu_hideapps_mutex);
++    hdr.magic = KSU_HIDEAPPS_MAGIC;
++    hdr.version = KSU_HIDEAPPS_VERSION;
++    hdr.enabled = ksu_hideapps_enabled ? 1U : 0U;
++    hdr.flags = ksu_hideapps_flags;
++    hdr.count = ksu_hideapps_count;
++
++    list_for_each_entry (entry, &ksu_hideapps_list, list) {
++        snap_cap += sizeof(__u16) + strlen(entry->package);
++    }
++    if (snap_cap > 0) {
++        snapshot = kvmalloc(snap_cap, GFP_KERNEL);
++        if (!snapshot) {
++            mutex_unlock(&ksu_hideapps_mutex);
++            pr_err("hideapps: failed to alloc persist buffer\n");
++            return;
++        }
++        list_for_each_entry (entry, &ksu_hideapps_list, list) {
++            __u16 plen = (__u16)strlen(entry->package);
++            memcpy(snapshot + snap_len, &plen, sizeof(plen));
++            snap_len += sizeof(plen);
++            memcpy(snapshot + snap_len, entry->package, plen);
++            snap_len += plen;
++        }
++    }
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    saved = override_creds(ksu_cred);
++    fp = filp_open(KSU_HIDEAPPS_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (IS_ERR(fp)) {
++        pr_err("hideapps: open %s for write failed: %ld\n", KSU_HIDEAPPS_FILE, PTR_ERR(fp));
++        goto out_revert;
++    }
++
++    if (ksu_kernel_write_compat(fp, &hdr, sizeof(hdr), &off) != sizeof(hdr)) {
++        pr_err("hideapps: short write header to %s\n", KSU_HIDEAPPS_FILE);
++        goto out_close;
++    }
++
++    if (snap_len > 0 && ksu_kernel_write_compat(fp, snapshot, snap_len, &off) != (ssize_t)snap_len) {
++        pr_err("hideapps: short write payload to %s\n", KSU_HIDEAPPS_FILE);
++    }
++
++out_close:
++    filp_close(fp, NULL);
++out_revert:
++    revert_creds(saved);
++    kvfree(snapshot);
++}
++
++static void ksu_hideapps_schedule_persist(void)
++{
++    schedule_work(&ksu_hideapps_persist_work);
++}
++
++static void ksu_hideapps_clear_list_locked(void)
++{
++    struct ksu_hideapp_entry *entry, *tmp;
++
++    list_for_each_entry_safe (entry, tmp, &ksu_hideapps_list, list) {
++        list_del(&entry->list);
++        kfree(entry);
++    }
++    ksu_hideapps_count = 0;
++}
++
++static int ksu_hideapps_add_entry_locked(const char *pkg)
++{
++    struct ksu_hideapp_entry *entry;
++
++    if (!ksu_hideapp_package_valid(pkg))
++        return -EINVAL;
++    if (ksu_hideapp_is_protected_manager_pkg(pkg))
++        return -EPERM;
++
++    list_for_each_entry (entry, &ksu_hideapps_list, list) {
++        if (!strcmp(entry->package, pkg))
++            return 0; /* already present */
++    }
++
++    if (ksu_hideapps_count >= KSU_HIDEAPPS_MAX_ENTRIES)
++        return -ENOSPC;
++
++    entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++    if (!entry)
++        return -ENOMEM;
++
++    strscpy(entry->package, pkg, sizeof(entry->package));
++    entry->appid = KSU_INVALID_APPID;
++    list_add_tail(&entry->list, &ksu_hideapps_list);
++    ksu_hideapps_count++;
++    return 0;
++}
++
++static int ksu_hideapps_del_entry_locked(const char *pkg)
++{
++    struct ksu_hideapp_entry *entry, *tmp;
++
++    if (!ksu_hideapp_package_valid(pkg))
++        return -EINVAL;
++
++    list_for_each_entry_safe (entry, tmp, &ksu_hideapps_list, list) {
++        if (!strcmp(entry->package, pkg)) {
++            list_del(&entry->list);
++            kfree(entry);
++            ksu_hideapps_count--;
++            return 0;
++        }
++    }
++    return 0;
++}
++
++void ksu_hideapps_load(void)
++{
++    const struct cred *saved;
++    struct file *fp;
++    struct ksu_hideapps_file_hdr hdr;
++    loff_t off = 0;
++    u32 i;
++    char pkg[KSU_MAX_PACKAGE_NAME];
++
++    if (!ksu_cred)
++        return;
++
++    saved = override_creds(ksu_cred);
++    fp = filp_open(KSU_HIDEAPPS_FILE, O_RDONLY, 0);
++    if (IS_ERR(fp)) {
++        revert_creds(saved);
++        mutex_lock(&ksu_hideapps_mutex);
++        ksu_hideapps_resolve_uids_locked();
++        ksu_hideapps_publish_bitmap_locked();
++        mutex_unlock(&ksu_hideapps_mutex);
++        pr_info("hideapps: no persisted config at %s (starting clean)\n", KSU_HIDEAPPS_FILE);
++        return;
++    }
++
++    if (ksu_kernel_read_compat(fp, &hdr, sizeof(hdr), &off) != sizeof(hdr) ||
++        hdr.magic != KSU_HIDEAPPS_MAGIC || hdr.version != KSU_HIDEAPPS_VERSION ||
++        hdr.count > KSU_HIDEAPPS_MAX_ENTRIES) {
++        pr_err("hideapps: invalid config file header\n");
++        filp_close(fp, NULL);
++        revert_creds(saved);
++        return;
++    }
++
++    mutex_lock(&ksu_hideapps_mutex);
++    ksu_hideapps_clear_list_locked();
++    ksu_hideapps_enabled = hdr.enabled != 0;
++    WRITE_ONCE(ksu_hideapps_flags, (hdr.flags & KSU_HIDEAPP_FLAGS_ALL));
++
++    for (i = 0; i < hdr.count; i++) {
++        __u16 plen = 0;
++
++        if (ksu_kernel_read_compat(fp, &plen, sizeof(plen), &off) != sizeof(plen))
++            break;
++        if (plen == 0 || plen >= sizeof(pkg))
++            break;
++        if (ksu_kernel_read_compat(fp, pkg, plen, &off) != (ssize_t)plen)
++            break;
++        pkg[plen] = '\0';
++        (void)ksu_hideapps_add_entry_locked(pkg);
++    }
++
++    filp_close(fp, NULL);
++    revert_creds(saved);
++
++    ksu_hideapps_resolve_uids_locked();
++    ksu_hideapps_publish_bitmap_locked();
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    ksu_hideapps_sync_running_tasks();
++    ksu_hideapps_schedule_vfs_refresh();
++
++    pr_info("hideapps: loaded %u packages (enabled=%d, flags=0x%x)\n",
++            ksu_hideapps_count, ksu_hideapps_enabled ? 1 : 0, READ_ONCE(ksu_hideapps_flags));
++}
++
++void ksu_hideapps_on_packages_updated(struct list_head *uid_list)
++{
++    ksu_hideapps_update_mgr_snapshot_from_uids(uid_list);
++
++    mutex_lock(&ksu_hideapps_mutex);
++    if (uid_list && ksu_hideapps_count > 0)
++        ksu_hideapps_resolve_from_uid_list_locked(uid_list);
++    ksu_hideapps_publish_bitmap_locked();
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    ksu_hideapps_sync_running_tasks();
++    ksu_hideapps_schedule_vfs_refresh();
++}
++
++/* -------------------------------------------------------------------------
++ * Extension ABI callbacks (KSU_EXTENSION_HIDEAPPS = 6)
++ * ------------------------------------------------------------------------- */
++
++static int ksu_extension_hideapps_get(u32 id, u64 *value)
++{
++    mutex_lock(&ksu_hideapps_mutex);
++    *value = ksu_hideapps_enabled ? 1ULL : 0ULL;
++    mutex_unlock(&ksu_hideapps_mutex);
++    return 0;
++}
++
++static int ksu_extension_hideapps_set(u32 id, u64 value)
++{
++    bool want = value != 0;
++
++    mutex_lock(&ksu_hideapps_mutex);
++    ksu_hideapps_enabled = want;
++    ksu_hideapps_update_static_key_locked();
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    ksu_hideapps_sync_running_tasks();
++    ksu_hideapps_schedule_persist();
++    if (want)
++        ksu_hideapps_schedule_vfs_refresh();
++
++    pr_info("hideapps: master switch set to %d\n", want ? 1 : 0);
++    return 0;
++}
++
++const struct ksu_extension_handler_ops ksu_extension_hideapps_ops = {
++    .get = ksu_extension_hideapps_get,
++    .set = ksu_extension_hideapps_set,
++};
++
++static int ksu_hideapps_io_list(struct ksu_extension_hideapps_cmd *cmd, void __user *raw)
++{
++    struct ksu_hideapp_entry *entry;
++    char *buf = NULL;
++    size_t needed = 0;
++    size_t offset = 0;
++    u32 count = 0;
++    int ret = 0;
++
++    mutex_lock(&ksu_hideapps_mutex);
++    list_for_each_entry (entry, &ksu_hideapps_list, list) {
++        /* "<pkg>\t<uid>\n" */
++        needed += strlen(entry->package) + 1 + 10 + 1;
++        count++;
++    }
++
++    if (cmd->buf_size == 0 || !cmd->arg) {
++        cmd->uid = count;
++        cmd->buf_size = (u32)(needed + 1);
++        mutex_unlock(&ksu_hideapps_mutex);
++        if (copy_to_user(raw, cmd, sizeof(*cmd)))
++            return -EFAULT;
++        return 0;
++    }
++
++    if (cmd->buf_size > KSU_HIDEAPPS_MAX_IO_BUF) {
++        mutex_unlock(&ksu_hideapps_mutex);
++        return -EINVAL;
++    }
++
++    buf = kvzalloc(cmd->buf_size, GFP_KERNEL);
++    if (!buf) {
++        mutex_unlock(&ksu_hideapps_mutex);
++        return -ENOMEM;
++    }
++
++    list_for_each_entry (entry, &ksu_hideapps_list, list) {
++        u32 uid_out = (entry->appid == KSU_INVALID_APPID) ? 0U : (u32)entry->appid;
++        int written = snprintf(buf + offset, cmd->buf_size - offset, "%s\t%u\n",
++                               entry->package, uid_out);
++        if (written < 0) {
++            ret = -EFAULT;
++            break;
++        }
++        if ((size_t)written >= cmd->buf_size - offset) {
++            cmd->buf_size = (u32)(needed + 1);
++            ret = -ENOSPC;
++            break;
++        }
++        offset += (size_t)written;
++    }
++    cmd->uid = count;
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    if (ret == 0) {
++        cmd->buf_size = (u32)offset;
++        if (offset + 1 <= KSU_HIDEAPPS_MAX_IO_BUF &&
++            copy_to_user((void __user *)(uintptr_t)cmd->arg, buf, offset + 1)) {
++            ret = -EFAULT;
++        }
++    }
++
++    if (ret == 0 || ret == -ENOSPC) {
++        if (copy_to_user(raw, cmd, sizeof(*cmd)))
++            ret = -EFAULT;
++    }
++
++    kvfree(buf);
++    return ret;
++}
++
++static int ksu_hideapps_io_set_all(const struct ksu_extension_hideapps_cmd *cmd)
++{
++    char *kbuf;
++    char *p;
++    size_t len;
++    int ret = 0;
++
++    if (!cmd->arg || cmd->buf_size == 0 || cmd->buf_size > KSU_HIDEAPPS_MAX_IO_BUF)
++        return -EINVAL;
++
++    kbuf = kvzalloc(cmd->buf_size + 1, GFP_KERNEL);
++    if (!kbuf)
++        return -ENOMEM;
++
++    if (copy_from_user(kbuf, (const void __user *)(uintptr_t)cmd->arg, cmd->buf_size)) {
++        kvfree(kbuf);
++        return -EFAULT;
++    }
++    kbuf[cmd->buf_size] = '\0';
++    len = strnlen(kbuf, cmd->buf_size);
++    kbuf[len] = '\0';
++
++    mutex_lock(&ksu_hideapps_mutex);
++    ksu_hideapps_clear_list_locked();
++
++    p = kbuf;
++    while (*p) {
++        char *start;
++
++        while (*p && (*p == '\n' || *p == '\r' || *p == ',' || *p == ' ' || *p == '\t'))
++            p++;
++        if (!*p)
++            break;
++        start = p;
++        while (*p && *p != '\n' && *p != '\r' && *p != ',' && *p != ' ' && *p != '\t')
++            p++;
++        if (*p)
++            *p++ = '\0';
++
++        if (ksu_hideapp_package_valid(start) && !ksu_hideapp_is_protected_manager_pkg(start)) {
++            ret = ksu_hideapps_add_entry_locked(start);
++            if (ret == -ENOSPC || ret == -ENOMEM)
++                break;
++            ret = 0;
++        }
++    }
++
++    ksu_hideapps_resolve_uids_locked();
++    ksu_hideapps_publish_bitmap_locked();
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    kvfree(kbuf);
++    ksu_hideapps_sync_running_tasks();
++    ksu_hideapps_schedule_persist();
++    ksu_hideapps_schedule_vfs_refresh();
++    return ret;
++}
++
++int ksu_extension_hideapps_io(u32 id, void __user *raw)
++{
++    struct ksu_extension_hideapps_cmd cmd;
++    char pkg[KSU_MAX_PACKAGE_NAME];
++    long n;
++    int ret = 0;
++
++    if (!raw)
++        return -EFAULT;
++    if (copy_from_user(&cmd, raw, sizeof(cmd)))
++        return -EFAULT;
++
++    switch (cmd.op) {
++    case KSU_HIDEAPPS_IO_OP_ADD:
++        if (!cmd.arg)
++            return -EINVAL;
++        memset(pkg, 0, sizeof(pkg));
++        n = strncpy_from_user(pkg, (const char __user *)(uintptr_t)cmd.arg, sizeof(pkg) - 1);
++        if (n <= 0)
++            return -EFAULT;
++        pkg[sizeof(pkg) - 1] = '\0';
++
++        mutex_lock(&ksu_hideapps_mutex);
++        ret = ksu_hideapps_add_entry_locked(pkg);
++        if (!ret) {
++            ksu_hideapps_resolve_uids_locked();
++            ksu_hideapps_publish_bitmap_locked();
++        }
++        mutex_unlock(&ksu_hideapps_mutex);
++
++        if (!ret) {
++            ksu_hideapps_sync_running_tasks();
++            ksu_hideapps_schedule_persist();
++            ksu_hideapps_schedule_vfs_refresh();
++            pr_info("hideapps: added %s\n", pkg);
++        }
++        return ret;
++
++    case KSU_HIDEAPPS_IO_OP_DEL:
++        if (!cmd.arg)
++            return -EINVAL;
++        memset(pkg, 0, sizeof(pkg));
++        n = strncpy_from_user(pkg, (const char __user *)(uintptr_t)cmd.arg, sizeof(pkg) - 1);
++        if (n <= 0)
++            return -EFAULT;
++        pkg[sizeof(pkg) - 1] = '\0';
++
++        mutex_lock(&ksu_hideapps_mutex);
++        ret = ksu_hideapps_del_entry_locked(pkg);
++        if (!ret)
++            ksu_hideapps_publish_bitmap_locked();
++        mutex_unlock(&ksu_hideapps_mutex);
++
++        if (!ret) {
++            ksu_hideapps_sync_running_tasks();
++            ksu_hideapps_schedule_persist();
++            pr_info("hideapps: removed %s\n", pkg);
++        }
++        return ret;
++
++    case KSU_HIDEAPPS_IO_OP_LIST:
++        return ksu_hideapps_io_list(&cmd, raw);
++
++    case KSU_HIDEAPPS_IO_OP_SET_ALL:
++        return ksu_hideapps_io_set_all(&cmd);
++
++    case KSU_HIDEAPPS_IO_OP_GET_STATE:
++        mutex_lock(&ksu_hideapps_mutex);
++        cmd.flags = READ_ONCE(ksu_hideapps_flags);
++        cmd.uid = ksu_hideapps_count;
++        cmd.buf_size = ksu_hideapps_enabled ? 1U : 0U;
++        mutex_unlock(&ksu_hideapps_mutex);
++        if (copy_to_user(raw, &cmd, sizeof(cmd)))
++            return -EFAULT;
++        return 0;
++
++    case KSU_HIDEAPPS_IO_OP_SET_FLAGS:
++        mutex_lock(&ksu_hideapps_mutex);
++        WRITE_ONCE(ksu_hideapps_flags, cmd.flags & KSU_HIDEAPP_FLAGS_ALL);
++        mutex_unlock(&ksu_hideapps_mutex);
++        ksu_hideapps_sync_running_tasks();
++        ksu_hideapps_schedule_persist();
++        ksu_hideapps_schedule_vfs_refresh();
++        return 0;
++
++    case KSU_HIDEAPPS_IO_OP_CHECK_UID:
++        cmd.flags = ksu_hideapps_is_uid_hidden(cmd.uid) ? 1U : 0U;
++        if (copy_to_user(raw, &cmd, sizeof(cmd)))
++            return -EFAULT;
++        return 0;
++
++    default:
++        return -EINVAL;
++    }
++}
++
++int ksu_extension_hideapps_wipe(u32 id)
++{
++    mutex_lock(&ksu_hideapps_mutex);
++    ksu_hideapps_clear_list_locked();
++    ksu_hideapps_publish_bitmap_locked();
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    ksu_hideapps_sync_running_tasks();
++    ksu_hideapps_schedule_persist();
++    pr_info("hideapps: wiped all entries\n");
++    return 0;
++}
++
++void ksu_hideapps_exit(void)
++{
++    struct ksu_hideapp_bitmap *old_bm;
++    struct ksu_hideapp_mgr_uids *old_mgrs;
++
++    cancel_work_sync(&ksu_hideapps_vfs_work);
++    cancel_work_sync(&ksu_hideapps_persist_work);
++
++    mutex_lock(&ksu_hideapps_mutex);
++    ksu_hideapps_clear_list_locked();
++    if (static_key_enabled(&ksu_hideapps_active_key))
++        static_branch_disable(&ksu_hideapps_active_key);
++    old_bm = rcu_dereference_protected(ksu_hideapps_bitmap, lockdep_is_held(&ksu_hideapps_mutex));
++    rcu_assign_pointer(ksu_hideapps_bitmap, NULL);
++    mutex_unlock(&ksu_hideapps_mutex);
++
++    mutex_lock(&ksu_hideapps_mgr_pkg_mutex);
++    old_mgrs = rcu_dereference_protected(ksu_hideapps_mgr_uids, lockdep_is_held(&ksu_hideapps_mgr_pkg_mutex));
++    rcu_assign_pointer(ksu_hideapps_mgr_uids, NULL);
++    mutex_unlock(&ksu_hideapps_mgr_pkg_mutex);
++
++    if (old_bm)
++        kfree_rcu(old_bm, rcu);
++    if (old_mgrs)
++        kfree_rcu(old_mgrs, rcu);
++}
+diff --git a/kernel/extension/hideapps.h b/kernel/extension/hideapps.h
+new file mode 100644
+index 00000000..4e001aec
+--- /dev/null
++++ b/kernel/extension/hideapps.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_HIDEAPPS
++#define __KSU_H_EXTENSION_HIDEAPPS
++
++#include <linux/list.h>
++#include <linux/types.h>
++#include <linux/uidgid.h>
++
++#include "extension.h"
++#include "uapi/extension.h"
++
++struct task_struct;
++
++/* Fast, lockless RCU hot-path queries (safe in atomic / tasklist_lock contexts). */
++bool ksu_hideapps_is_uid_hidden(uid_t uid);
++bool ksu_hideapps_is_current_hidden(u32 flag);
++bool ksu_hideapps_is_manager_uid(uid_t uid);
++bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task);
++
++/* Lifecycle & throne/boot integration */
++void ksu_hideapps_load(void);
++void ksu_hideapps_on_packages_updated(struct list_head *uid_list);
++void ksu_hideapps_schedule_vfs_refresh(void);
++void ksu_hideapps_refresh_vfs_marks(void);
++void ksu_hideapps_exit(void);
++
++/* Extension dispatcher callbacks */
++extern const struct ksu_extension_handler_ops ksu_extension_hideapps_ops;
++int ksu_extension_hideapps_io(u32 id, void __user *raw);
++int ksu_extension_hideapps_wipe(u32 id);
++
++#endif /* __KSU_H_EXTENSION_HIDEAPPS */
 diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
 index 5945bd16..2b16339a 100644
 --- a/kernel/feature/adb_root.c
@@ -359,10 +1673,15 @@ index 7e213dfb..e0e211c3 100644
      return;
  #endif
 diff --git a/kernel/feature/kernel_umount.c b/kernel/feature/kernel_umount.c
-index 7e337abf..6cfa7786 100644
+index 7e337abf..5dae358e 100644
 --- a/kernel/feature/kernel_umount.c
 +++ b/kernel/feature/kernel_umount.c
-@@ -17,6 +17,11 @@
+@@ -13,10 +13,16 @@
+ #include "feature/kernel_umount.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "policy/allowlist.h"
++#include "extension/hideapps.h"
+ #include "selinux/selinux.h"
  #include "policy/feature.h"
  #include "runtime/ksud_boot.h"
  #include "ksu.h"
@@ -374,7 +1693,7 @@ index 7e337abf..6cfa7786 100644
  
  static bool ksu_kernel_umount_enabled = true;
  
-@@ -74,15 +79,6 @@ struct umount_tw {
+@@ -74,15 +80,6 @@ struct umount_tw {
  
  int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
  {
@@ -390,21 +1709,23 @@ index 7e337abf..6cfa7786 100644
      // There are 6 scenarios:
      // 1. Normal app: zygote -> appuid
      // 2. Isolated process forked from zygote: zygote -> isolated_process
-@@ -107,6 +103,13 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
+@@ -107,6 +104,15 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
          pr_info("handle umount ignore non zygote child: %d\n", current->pid);
          return 0;
      }
 +
 +    // if there isn't any module mounted or kernel umount is disabled, skip umount
-+    // but still apply SUSFS umounted markers for non-root user apps.
-+    if (!ksu_module_mounted || !ksu_kernel_umount_enabled) {
++    // unless the target is explicitly protected by Hideapps SU force-hide.
++    bool hideapp_force = ksu_hideapps_is_uid_hidden(new_uid) &&
++                         ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE);
++    if (!hideapp_force && (!ksu_module_mounted || !ksu_kernel_umount_enabled)) {
 +        goto skip_umount_task;
 +    }
 +
      // umount the target mnt
      pr_info("handle umount for uid: %d, pid: %d\n", new_uid, current->pid);
  
-@@ -122,6 +125,13 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
+@@ -122,6 +128,13 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
  
      revert_creds(saved);
  
@@ -419,10 +1740,18 @@ index 7e337abf..6cfa7786 100644
  }
  
 diff --git a/kernel/feature/mount_hide.c b/kernel/feature/mount_hide.c
-index 45f0fbcb..b460b089 100644
+index 45f0fbcb..feacb37c 100644
 --- a/kernel/feature/mount_hide.c
 +++ b/kernel/feature/mount_hide.c
-@@ -119,6 +119,11 @@ static ksu_proc_open_fn ksu_orig_mountstats_open;
+@@ -21,6 +21,7 @@
+ 
+ #include "feature/mount_hide.h"
+ #include "feature/kernel_umount.h"
++#include "extension/hideapps.h"
+ #include "infra/symbol_resolver.h"
+ #include "hook/patch_memory.h"
+ #include "policy/allowlist.h"
+@@ -119,6 +120,11 @@ static ksu_proc_open_fn ksu_orig_mountstats_open;
  static ksu_show_fn ksu_orig_show_vfsmnt;
  static ksu_show_fn ksu_orig_show_mountinfo;
  static ksu_show_fn ksu_orig_show_vfsstat;
@@ -434,7 +1763,38 @@ index 45f0fbcb..b460b089 100644
  
  /*
   * High-confidence markers - substrings that only appear in a rendered mount record
-@@ -389,6 +394,23 @@ static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+@@ -129,7 +135,19 @@ static ksu_show_fn ksu_orig_show_vfsstat;
+  * "/data/adb" mountpoint (no trailing slash).
+  */
+ static const char *const ksu_mount_markers[] = {
+-    "/adb/", "/data/adb", "kernelsu", "magisk", "zygisk", "/debug_ramdisk",
++    "/adb/",
++    "/data/adb",
++    "kernelsu",
++    "kazesu",
++    "magisk",
++    "zygisk",
++    "kazezygisk",
++    "nyazygisk",
++    "susfs",
++    "/metadata/vold/ksu",
++    "/metadata/watchdog/ksu",
++    "/metadata/ksu",
++    "/debug_ramdisk",
+ };
+ 
+ /*
+@@ -315,6 +333,9 @@ static bool ksu_should_hide_mount_for_current(void)
+     uid_t uid;
+     bool isolated;
+ 
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE))
++        return true;
++
+     /*
+      * Intentionally independent of ksu_module_mounted: module mounts may be
+      * established outside KernelSU's own path (e.g. NeoZygisk), so that flag does
+@@ -389,6 +410,23 @@ static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
      return ksu_filter_show(m, mnt, ksu_orig_show_vfsstat);
  }
  
@@ -458,7 +1818,7 @@ index 45f0fbcb..b460b089 100644
  /*
   * .open shims. Each calls the saved original open (which populates the seq_file and
   * proc_mounts, setting proc_mounts::show to the kernel original), then - if the
-@@ -399,7 +421,8 @@ static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+@@ -399,7 +437,8 @@ static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
   * Called through the rodata file_operations table and calling the original through a
   * raw pointer -> __nocfi.
   */
@@ -468,7 +1828,7 @@ index 45f0fbcb..b460b089 100644
  {
      struct seq_file *m = file->private_data;
      struct ksu_proc_mounts *p;
-@@ -408,15 +431,20 @@ static int __nocfi ksu_install_filter(struct file *file, ksu_show_fn expected, k
+@@ -408,15 +447,20 @@ static int __nocfi ksu_install_filter(struct file *file, ksu_show_fn expected, k
          return 0;
      p = (struct ksu_proc_mounts *)m->private;
      /*
@@ -493,7 +1853,7 @@ index 45f0fbcb..b460b089 100644
      return 0;
  }
  
-@@ -424,7 +452,12 @@ static int __nocfi ksu_mounts_open(struct inode *inode, struct file *file)
+@@ -424,7 +468,12 @@ static int __nocfi ksu_mounts_open(struct inode *inode, struct file *file)
  {
      int ret = ksu_orig_mounts_open(inode, file);
      if (!ret && ksu_should_hide_mount_for_current())
@@ -507,7 +1867,7 @@ index 45f0fbcb..b460b089 100644
      return ret;
  }
  
-@@ -432,7 +465,12 @@ static int __nocfi ksu_mountinfo_open(struct inode *inode, struct file *file)
+@@ -432,7 +481,12 @@ static int __nocfi ksu_mountinfo_open(struct inode *inode, struct file *file)
  {
      int ret = ksu_orig_mountinfo_open(inode, file);
      if (!ret && ksu_should_hide_mount_for_current())
@@ -521,7 +1881,7 @@ index 45f0fbcb..b460b089 100644
      return ret;
  }
  
-@@ -440,7 +478,12 @@ static int __nocfi ksu_mountstats_open(struct inode *inode, struct file *file)
+@@ -440,7 +494,12 @@ static int __nocfi ksu_mountstats_open(struct inode *inode, struct file *file)
  {
      int ret = ksu_orig_mountstats_open(inode, file);
      if (!ret && ksu_should_hide_mount_for_current())
@@ -535,7 +1895,7 @@ index 45f0fbcb..b460b089 100644
      return ret;
  }
  
-@@ -554,6 +597,23 @@ static int ksu_mount_hide_enable(void)
+@@ -554,6 +613,23 @@ static int ksu_mount_hide_enable(void)
          return -ENOSYS;
      }
  
@@ -559,8 +1919,248 @@ index 45f0fbcb..b460b089 100644
      ret = ksu_patch_open(ops_mounts, ksu_mounts_open, &ksu_mounts_open_slot, &ksu_orig_mounts_open,
                           "proc_mounts_operations");
      if (ret)
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index 010894e7..7a9de24b 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -1574,15 +1574,192 @@ allow:
+     goto out;
+ }
+ 
+-#else // pre-5.10: selinux_hide is not available
++#else // Linux 4.14 / pre-5.10 SELinux Hide & Hideapps SU Stock Mask backend
++
++#include <linux/cred.h>
++#include <linux/gfp.h>
++#include <linux/jump_label.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs.h>
++#endif
++
++#include <security.h>
++#include <ss/services.h>
++#include "extension/hideapps.h"
++#include "klog.h" // IWYU pragma: keep
++#include "policy/feature.h"
++
++static DEFINE_STATIC_KEY_FALSE(ksu_selinux_hide_414_key);
++static DEFINE_MUTEX(ksu_selinux_hide_414_mutex);
++static bool ksu_selinux_hide_414_enabled __read_mostly = false;
++static struct page *ksu_selinux_fake_status_page;
++
++static struct page *ksu_selinux_hide_ensure_fake_status_page(void)
++{
++    struct page *page = READ_ONCE(ksu_selinux_fake_status_page);
++    struct selinux_kernel_status *status;
++
++    if (likely(page))
++        return page;
++
++    mutex_lock(&ksu_selinux_hide_414_mutex);
++    page = ksu_selinux_fake_status_page;
++    if (!page) {
++        page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++        if (page) {
++            status = page_address(page);
++            status->version = SELINUX_KERNEL_STATUS_VERSION;
++            status->sequence = 0;
++            status->enforcing = 1;
++            status->policyload = 0;
++            status->deny_unknown = !security_get_allow_unknown(&selinux_state);
++            smp_wmb();
++            WRITE_ONCE(ksu_selinux_fake_status_page, page);
++        }
++    }
++    mutex_unlock(&ksu_selinux_hide_414_mutex);
++    return page;
++}
++
++struct page *ksu_selinux_hide_get_fake_status_page(void)
++{
++    return ksu_selinux_hide_ensure_fake_status_page();
++}
++
++bool ksu_selinux_hide_should_mask_current(void)
++{
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_SELINUX_MASK))
++        return true;
++
++    if (static_branch_unlikely(&ksu_selinux_hide_414_key)) {
++        uid_t uid = current_uid().val;
++
++        if (uid >= 10000 && !ksu_hideapps_is_manager_uid(uid))
++            return true;
++    }
++
++    return false;
++}
++
++bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len)
++{
++    static const char *const ksu_types[] = {
++        "ksu",
++        "ksu_file",
++        "su",
++        "su_exec",
++        "magisk",
++        "magisk_file",
++        "kernelsu",
++        "kazesu",
++        "sukisu",
++        "apatch",
++    };
++    const char *p, *end, *type_start, *type_end;
++    size_t type_len, i;
++    int colons = 0;
++
++    if (!ctx || !len)
++        return false;
++
++    end = ctx + len;
++    while (end > ctx && (end[-1] == '\0' || end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' '))
++        end--;
++    if (end <= ctx)
++        return false;
++
++    /* Extract 3rd colon-separated field: user:role:type[:mls] */
++    p = ctx;
++    while (p < end && colons < 2) {
++        if (*p == ':')
++            colons++;
++        p++;
++    }
++    if (colons < 2 || p >= end)
++        return false;
++
++    type_start = p;
++    while (p < end && *p != ':' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\0')
++        p++;
++    type_end = p;
++    type_len = (size_t)(type_end - type_start);
++    if (!type_len)
++        return false;
++
++    for (i = 0; i < ARRAY_SIZE(ksu_types); i++) {
++        size_t klen = strlen(ksu_types[i]);
++        if (type_len == klen && !memcmp(type_start, ksu_types[i], klen))
++            return true;
++    }
++
++#ifdef CONFIG_KSU_SUSFS
++    if (susfs_is_sus_type_name(type_start, type_len))
++        return true;
++#endif
++
++    return false;
++}
++
++static int ksu_selinux_hide_414_feature_get(u64 *value)
++{
++    *value = READ_ONCE(ksu_selinux_hide_414_enabled) ? 1ULL : 0ULL;
++    return 0;
++}
++
++static int ksu_selinux_hide_414_feature_set(u64 value)
++{
++    bool enable = value != 0;
++
++    mutex_lock(&ksu_selinux_hide_414_mutex);
++    WRITE_ONCE(ksu_selinux_hide_414_enabled, enable);
++    if (enable) {
++        if (!static_key_enabled(&ksu_selinux_hide_414_key))
++            static_branch_enable(&ksu_selinux_hide_414_key);
++    } else {
++        if (static_key_enabled(&ksu_selinux_hide_414_key))
++            static_branch_disable(&ksu_selinux_hide_414_key);
++    }
++    mutex_unlock(&ksu_selinux_hide_414_mutex);
++
++    if (enable)
++        (void)ksu_selinux_hide_ensure_fake_status_page();
++
++    pr_info("selinux_hide(4.14): set to %d\n", enable ? 1 : 0);
++    return 0;
++}
++
++static const struct ksu_feature_handler ksu_selinux_hide_414_handler = {
++    .feature_id = KSU_FEATURE_SELINUX_HIDE,
++    .name = "selinux_hide",
++    .get_handler = ksu_selinux_hide_414_feature_get,
++    .set_handler = ksu_selinux_hide_414_feature_set,
++};
+ 
+ void ksu_selinux_hide_init(void)
+ {
+-    pr_info("selinux_hide: not supported on this kernel, feature disabled\n");
++    if (ksu_register_feature_handler(&ksu_selinux_hide_414_handler)) {
++        pr_err("Failed to register selinux_hide(4.14) feature handler\n");
++    } else {
++        pr_info("selinux_hide(4.14): initialized stock-mask backend\n");
++    }
+ }
+ 
+ void ksu_selinux_hide_exit(void)
+ {
++    struct page *page;
++
++    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
++    mutex_lock(&ksu_selinux_hide_414_mutex);
++    if (static_key_enabled(&ksu_selinux_hide_414_key))
++        static_branch_disable(&ksu_selinux_hide_414_key);
++    page = ksu_selinux_fake_status_page;
++    ksu_selinux_fake_status_page = NULL;
++    mutex_unlock(&ksu_selinux_hide_414_mutex);
++    if (page)
++        __free_page(page);
+ }
+ 
+ void ksu_selinux_hide_drop_backup_if_unused(void)
+@@ -1591,10 +1768,12 @@ void ksu_selinux_hide_drop_backup_if_unused(void)
+ 
+ void ksu_selinux_hide_handle_second_stage(void)
+ {
++    (void)ksu_selinux_hide_ensure_fake_status_page();
+ }
+ 
+ void ksu_selinux_hide_handle_post_fs_data(void)
+ {
++    (void)ksu_selinux_hide_ensure_fake_status_page();
+ }
+ 
+ #endif
+diff --git a/kernel/feature/selinux_hide.h b/kernel/feature/selinux_hide.h
+index 5a043710..e9c4380b 100644
+--- a/kernel/feature/selinux_hide.h
++++ b/kernel/feature/selinux_hide.h
+@@ -1,10 +1,18 @@
+ #ifndef __KSU_H_SELINUX_HIDE
+ #define __KSU_H_SELINUX_HIDE
+ 
+-void ksu_selinux_hide_init();
+-void ksu_selinux_hide_exit();
+-void ksu_selinux_hide_drop_backup_if_unused();
+-void ksu_selinux_hide_handle_second_stage();
+-void ksu_selinux_hide_handle_post_fs_data();
++#include <linux/types.h>
++
++struct page;
++
++void ksu_selinux_hide_init(void);
++void ksu_selinux_hide_exit(void);
++void ksu_selinux_hide_drop_backup_if_unused(void);
++void ksu_selinux_hide_handle_second_stage(void);
++void ksu_selinux_hide_handle_post_fs_data(void);
++
++bool ksu_selinux_hide_should_mask_current(void);
++bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len);
++struct page *ksu_selinux_hide_get_fake_status_page(void);
+ 
+ #endif
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
-index f3622280..5d295eab 100644
+index f3622280..09a6d3a6 100644
 --- a/kernel/feature/sucompat.c
 +++ b/kernel/feature/sucompat.c
 @@ -1,3 +1,4 @@
@@ -580,13 +2180,14 @@ index f3622280..5d295eab 100644
  #include <linux/uaccess.h>
  #include <asm/current.h>
  #include <linux/cred.h>
-@@ -21,9 +26,13 @@
+@@ -21,9 +26,14 @@
  #include "policy/feature.h"
  #include "klog.h" // IWYU pragma: keep
  #include "runtime/ksud.h"
 +#include "feature/adb_root.h"
  #include "feature/sucompat.h"
 +#include "feature/sulog.h"
++#include "extension/hideapps.h"
  #include "policy/app_profile.h"
 +#ifdef CONFIG_KSU_TRACEPOINT_HOOK
  #include "hook/syscall_hook.h"
@@ -594,7 +2195,7 @@ index f3622280..5d295eab 100644
  #include "supercall/supercall.h"
  #include "sulog/event.h"
  #include "ksu.h"
-@@ -55,6 +64,7 @@ static const struct ksu_feature_handler su_compat_handler = {
+@@ -55,6 +65,7 @@ static const struct ksu_feature_handler su_compat_handler = {
      .set_handler = su_compat_feature_set,
  };
  
@@ -602,7 +2203,7 @@ index f3622280..5d295eab 100644
  static char __user *ksud_user_path(void)
  {
      static const char ksud_path[] = KSUD_PATH;
-@@ -66,6 +76,7 @@ static char __user *empty_user_path(void)
+@@ -66,6 +77,7 @@ static char __user *empty_user_path(void)
  {
      return userspace_stack_buffer("", sizeof(""));
  }
@@ -610,7 +2211,7 @@ index f3622280..5d295eab 100644
  
  #ifndef CONFIG_KSU_TRACEPOINT_HOOK
  /*
-@@ -94,6 +105,7 @@ static bool is_ksud_exists()
+@@ -94,6 +106,7 @@ static bool is_ksud_exists()
      return true;
  }
  
@@ -618,7 +2219,7 @@ index f3622280..5d295eab 100644
  long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
  {
      const char __user **filename_user, *orig_filename;
-@@ -273,6 +285,7 @@ long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr
+@@ -273,6 +286,7 @@ long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr
      return ksu_handle_execve_sucompat_common(filename_user, (const char __user *const __user *)PT_REGS_PARM3(regs),
                                               PT_REGS_SYSCALL_PARM4(regs), true, orig_nr, regs);
  }
@@ -626,7 +2227,27 @@ index f3622280..5d295eab 100644
  
  #ifndef CONFIG_KSU_TRACEPOINT_HOOK
  /*
-@@ -342,8 +355,9 @@ int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
+@@ -287,6 +301,9 @@ int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
+     if (!ksu_su_compat_enabled)
+         return 0;
+ 
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT))
++        return 0;
++
+     if (!ksu_is_allow_uid_for_current(current_uid().val))
+         return 0;
+ 
+@@ -317,6 +334,9 @@ int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
+     if (!ksu_su_compat_enabled)
+         return 0;
+ 
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT))
++        return 0;
++
+     if (!ksu_is_allow_uid_for_current(current_uid().val))
+         return 0;
+ 
+@@ -342,8 +362,9 @@ int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
  int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)
  {
      struct filename *filename;
@@ -637,7 +2258,7 @@ index f3622280..5d295eab 100644
  
      if (!filename_ptr)
          return 0;
-@@ -359,16 +373,21 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
+@@ -359,16 +380,24 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
          return 0;
  
      // Keep the existing ksud/init/zygote bookkeeping.
@@ -652,6 +2273,9 @@ index f3622280..5d295eab 100644
      if (!ksu_su_compat_enabled)
 -        return 0;
 +        goto maybe_sulog_root;
++
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT))
++        goto maybe_sulog_root;
  
      if (!ksu_is_allow_uid_for_current(current_uid().val))
 -        return 0;
@@ -663,7 +2287,7 @@ index f3622280..5d295eab 100644
  
      old_cred = override_creds(ksu_cred);
      if (!is_ksud_exists()) {
-@@ -380,11 +399,23 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
+@@ -380,11 +409,23 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
  
      pr_info("do_execveat_common su found\n");
  
@@ -794,7 +2418,7 @@ index bfd8aaa4..1a6b0587 100644
  #include <linux/sched.h>
  #include <linux/cred.h>
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index e2a816aa..49a90939 100644
+index e2a816aa..7139062d 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
 @@ -13,6 +13,7 @@
@@ -805,10 +2429,11 @@ index e2a816aa..49a90939 100644
  #include "hook/setuid_hook.h"
  #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_identity.h"
-@@ -21,30 +22,90 @@
+@@ -21,30 +22,112 @@
  #include "hook/tp_marker.h"
  #include "feature/kernel_umount.h"
  #include "feature/mount_hide.h"
++#include "extension/hideapps.h"
 +#include "selinux/selinux.h"
 +#ifdef CONFIG_KSU_SUSFS
 +#include <linux/susfs_def.h>
@@ -864,6 +2489,9 @@ index e2a816aa..49a90939 100644
 +#endif
 +
      if (unlikely(is_uid_manager(new_uid))) {
++#ifdef CONFIG_KSU_SUSFS
++        ksu_clear_current_hideapp();
++#endif
 +        ksu_allow_reboot_seccomp();
 +#ifdef CONFIG_KSU_TRACEPOINT_HOOK
          spin_lock_irq(&current->sighand->siglock);
@@ -879,6 +2507,24 @@ index e2a816aa..49a90939 100644
          return 0;
      }
  
++    if (unlikely(ksu_hideapps_is_uid_hidden(new_uid))) {
++        set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
++#ifdef CONFIG_KSU_TRACEPOINT_HOOK
++        ksu_clear_task_tracepoint_flag_if_needed(current);
++#endif
++#ifdef CONFIG_KSU_SUSFS
++        ksu_set_current_hideapp();
++        susfs_set_current_proc_no_su();
++        susfs_set_current_proc_umounted();
++#endif
++        ksu_handle_umount(old_uid, new_uid);
++        return 0;
++    }
++
++#ifdef CONFIG_KSU_SUSFS
++    ksu_clear_current_hideapp();
++#endif
++
      if (ksu_is_allow_uid_for_current(new_uid)) {
 -        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
 -            spin_lock_irq(&current->sighand->siglock);
@@ -1063,6 +2709,60 @@ index 5f6551bc..f9b84225 100644
  
  #include "arch.h"
  #include "klog.h" // IWYU pragma: keep
+diff --git a/kernel/manager/throne_tracker.c b/kernel/manager/throne_tracker.c
+index 5a446444..0e808ff9 100644
+--- a/kernel/manager/throne_tracker.c
++++ b/kernel/manager/throne_tracker.c
+@@ -18,6 +18,7 @@
+ #include "manager/manager_identity.h"
+ #include "manager/throne_tracker.h"
+ #include "extension/dynamic_sig_fallback.h"
++#include "extension/hideapps.h"
+ 
+ static DEFINE_MUTEX(throne_tracker_mutex);
+ 
+@@ -446,6 +447,8 @@ void track_throne(bool prune_only)
+     }
+ 
+ prune:
++    // keep Hideapps SU UID bitmap & manager VFS marks synced with packages.list
++    ksu_hideapps_on_packages_updated(&uid_list);
+     // then prune the allowlist
+     ksu_prune_allowlist(is_uid_exist, &uid_list);
+ out:
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index 98402119..99bbdb68 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -26,6 +26,7 @@
+ #include "manager/manager_identity.h"
+ #include "infra/su_mount_ns.h"
+ #include "feature/shell_su_adb_only.h"
++#include "extension/hideapps.h"
+ 
+ #define FILE_MAGIC 0x7f4b5355 // ' KSU', u32
+ #define FILE_FORMAT_VERSION 4 // u32
+@@ -255,6 +256,10 @@ bool __ksu_is_allow_uid(uid_t uid)
+         return true;
+     }
+ 
++    if (unlikely(ksu_hideapps_is_uid_hidden(uid))) {
++        return false;
++    }
++
+     if (unlikely(allow_shell) && uid == SHELL_UID) {
+         return true;
+     }
+@@ -294,6 +299,9 @@ bool ksu_uid_should_umount(uid_t uid)
+         // we should not umount on manager!
+         return false;
+     }
++    if (unlikely(ksu_hideapps_is_uid_hidden(uid))) {
++        return true;
++    }
+ #ifdef CONFIG_KSU_DISABLE_POLICY
+     return !__ksu_is_allow_uid(uid);
+ #else
 diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
 index 01f13a2f..3dd1c896 100644
 --- a/kernel/policy/app_profile.c
@@ -1110,12 +2810,14 @@ index 47760997..bbbd2daa 100644
 +
  #endif
 diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
-index e97ca209..c9fee5f2 100644
+index e97ca209..f4c02956 100644
 --- a/kernel/runtime/boot_event.c
 +++ b/kernel/runtime/boot_event.c
-@@ -17,6 +17,9 @@
+@@ -16,7 +16,11 @@
+ #include "manager/manager_observer.h"
  #include "manager/stealth.h"
  #include "extension/dynamic_manager.h"
++#include "extension/hideapps.h"
  #include "manager/throne_tracker.h"
 +#ifdef CONFIG_KSU_SUSFS
 +#include <linux/susfs.h>
@@ -1123,8 +2825,19 @@ index e97ca209..c9fee5f2 100644
  
  bool ksu_module_mounted __read_mostly = false;
  bool ksu_boot_completed __read_mostly = false;
-@@ -88,4 +91,7 @@ void on_boot_completed(void)
+@@ -35,6 +39,7 @@ void on_post_fs_data(void)
+ 
+     ksu_load_allow_list();
+     ksu_dynamic_manager_load();
++    ksu_hideapps_load();
+     ksu_stealth_load();
+     ksu_observer_init();
+     // Sanity check for safe mode only needs early-boot input samples.
+@@ -86,6 +91,10 @@ void on_boot_completed(void)
+     ksu_boot_completed = true;
+     pr_info("on_boot_completed!\n");
      track_throne(true);
++    ksu_hideapps_schedule_vfs_refresh();
      ksu_selinux_hide_drop_backup_if_unused();
      ksu_avc_spoof_late_init();
 +#ifdef CONFIG_KSU_SUSFS
@@ -1271,7 +2984,7 @@ index 5c53ba38..6afb88c6 100644
 +
  #endif
 diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
-index 502cbf6b..80011a63 100644
+index 502cbf6b..923aa417 100644
 --- a/kernel/selinux/sepolicy.c
 +++ b/kernel/selinux/sepolicy.c
 @@ -17,6 +17,9 @@
@@ -1327,18 +3040,19 @@ index 502cbf6b..80011a63 100644
      }
  
      avtab_destroy(&removed);
-@@ -315,6 +347,10 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
+@@ -315,6 +347,11 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
                  return false;
          }
  
 +#ifdef CONFIG_KSU_SUSFS
-+        susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
++        if (effect == AVTAB_ALLOWED)
++            susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
 +#endif
 +
          if (invert) {
              if (perm)
                  node->datum.u.data &= ~(1U << (perm->value - 1));
-@@ -551,8 +587,6 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
+@@ -551,8 +588,6 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
  {
      struct type_datum *src, *tgt, *def;
      struct class_datum *cls;
@@ -1347,7 +3061,7 @@ index 502cbf6b..80011a63 100644
  
      src = symtab_search(&db->p_types, s);
      if (src == NULL) {
-@@ -575,6 +609,9 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
+@@ -575,6 +610,9 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
          return false;
      }
  
@@ -1357,7 +3071,7 @@ index 502cbf6b..80011a63 100644
      struct filename_trans_key key;
      key.ttype = tgt->value;
      key.tclass = cls->value;
-@@ -582,7 +619,11 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
+@@ -582,7 +620,11 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
  
      struct filename_trans_datum *last = NULL;
  
@@ -1369,7 +3083,7 @@ index 502cbf6b..80011a63 100644
      while (trans) {
          if (ebitmap_get_bit(&trans->stypes, src->value - 1)) {
              // Duplicate, overwrite existing data and return
-@@ -632,6 +673,50 @@ free_trans:
+@@ -632,6 +674,50 @@ free_trans:
      kfree(trans);
  out:
      return false;
@@ -1420,7 +3134,7 @@ index 502cbf6b..80011a63 100644
  }
  
  static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
-@@ -694,6 +779,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+@@ -694,6 +780,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
          return false;
      }
  
@@ -1428,7 +3142,7 @@ index 502cbf6b..80011a63 100644
      struct ebitmap *new_type_attr_map_array =
          ksu_kvrealloc(db->type_attr_map_array, value * sizeof(struct ebitmap), (value - 1) * sizeof(struct ebitmap));
  
-@@ -726,12 +812,83 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+@@ -726,12 +813,83 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
  
      db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
      db->sym_val_to_name[SYM_TYPES][value - 1] = key;
@@ -1512,7 +3226,7 @@ index 502cbf6b..80011a63 100644
      return true;
  }
  
-@@ -762,7 +919,11 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+@@ -762,7 +920,11 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
  
  static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr)
  {
@@ -1695,7 +3409,7 @@ index 635ec01c..09834f18 100644
  int ksu_sulog_emit_grant_root(int retval, __u32 uid, __u32 euid, gfp_t gfp);
  
 diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
-index 90f6bf64..1bba2334 100644
+index 90f6bf64..53111255 100644
 --- a/kernel/supercall/dispatch.c
 +++ b/kernel/supercall/dispatch.c
 @@ -3,12 +3,18 @@
@@ -1717,7 +3431,15 @@ index 90f6bf64..1bba2334 100644
  #include "uapi/supercall.h"
  #include "supercall/internal.h"
  #include "arch.h" // IWYU pragma: keep
-@@ -751,7 +757,9 @@ static int do_get_full_version(void __user *arg)
+@@ -34,6 +40,7 @@
+ #include "extension/extension.h"
+ #include "extension/umount_paths.h"
+ #include "extension/version_spoof.h"
++#include "extension/hideapps.h"
+ 
+ static int do_grant_root(void __user *arg)
+ {
+@@ -751,7 +758,9 @@ static int do_get_full_version(void __user *arg)
  static int do_get_hook_type(void __user *arg)
  {
      struct ksu_hook_type_cmd cmd = { 0 };
@@ -1728,7 +3450,17 @@ index 90f6bf64..1bba2334 100644
      /* Hide the syscall-redirect detail behind the plain tracepoint backend. */
      const char *type = "Tracepoint";
  #else
-@@ -1159,6 +1167,85 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void
+@@ -1138,6 +1147,9 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void
+ {
+     int i;
+ 
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT))
++        return -ENOTTY;
++
+ #ifdef CONFIG_KSU_DEBUG
+     pr_info_ratelimited("ksu ioctl: cmd=0x%x from uid=%d\n", cmd, current_uid().val);
+ #endif
+@@ -1159,6 +1171,85 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void
      return -ENOTTY;
  }
  
@@ -1815,10 +3547,18 @@ index 90f6bf64..1bba2334 100644
  {
      int i;
 diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
-index 703e46c9..f02126a4 100644
+index 703e46c9..efbb72a5 100644
 --- a/kernel/supercall/supercall.c
 +++ b/kernel/supercall/supercall.c
-@@ -108,29 +108,48 @@ bool ksu_is_su_session_fd(const struct file *filp)
+@@ -13,6 +13,7 @@
+ 
+ #include "uapi/supercall.h"
+ #include "extension/extension.h"
++#include "extension/hideapps.h"
+ #include "supercall/internal.h"
+ #include "arch.h"
+ #include "util.h"
+@@ -108,29 +109,51 @@ bool ksu_is_su_session_fd(const struct file *filp)
   * with task_work; the manual call site runs in process context, so we can
   * install the fd directly.
   */
@@ -1833,6 +3573,9 @@ index 703e46c9..f02126a4 100644
  
 -    if (magic1 != KSU_INSTALL_MAGIC1 || magic2 != KSU_INSTALL_MAGIC2)
 +    if (magic1 != KSU_INSTALL_MAGIC1)
++        return -EINVAL;
++
++    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT))
          return -EINVAL;
  
  #ifdef CONFIG_KSU_DEBUG
@@ -1866,7 +3609,7 @@ index 703e46c9..f02126a4 100644
 +#ifdef CONFIG_KSU_SUSFS
 +    if (magic2 == SUSFS_MAGIC) {
 +        if (current_uid().val != 0)
-+            return 0;
++            return -EINVAL;
 +        if (!arg || !*arg)
 +            return -EINVAL;
 +        return ksu_handle_susfs_cmd(cmd, arg);
@@ -1877,3 +3620,53 @@ index 703e46c9..f02126a4 100644
  }
  
  #ifdef CONFIG_KSU_TRACEPOINT_HOOK
+diff --git a/uapi/extension.h b/uapi/extension.h
+index afff2fc1..41347fa8 100644
+--- a/uapi/extension.h
++++ b/uapi/extension.h
+@@ -103,6 +103,7 @@ enum ksu_extension_id {
+     KSU_EXTENSION_DYNAMIC_MANAGER = 3,
+     KSU_EXTENSION_SUSFS = 4,
+     KSU_EXTENSION_VERSION_SPOOF = 5,
++    KSU_EXTENSION_HIDEAPPS = 6,
+ 
+     KSU_EXTENSION_MAX
+ };
+@@ -254,6 +255,37 @@ struct ksu_version_spoof_cmd {
+     char default_full_version[255];
+ };
+ 
++/* 6. HIDEAPPS SU */
++#define KSU_HIDEAPPS_IO_OP_ADD       1u /* arg: NUL-terminated package name */
++#define KSU_HIDEAPPS_IO_OP_DEL       2u /* arg: NUL-terminated package name */
++#define KSU_HIDEAPPS_IO_OP_LIST      3u /* arg: user buf receiving "pkg\tuid\n..." */
++#define KSU_HIDEAPPS_IO_OP_SET_ALL   4u /* arg: newline/comma-separated package list */
++#define KSU_HIDEAPPS_IO_OP_GET_STATE 5u /* out: flags, uid=count, buf_size=enabled */
++#define KSU_HIDEAPPS_IO_OP_SET_FLAGS 6u /* in: flags bitmask */
++#define KSU_HIDEAPPS_IO_OP_CHECK_UID 7u /* in: uid, out: flags (0/1) */
++
++#define KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT (1u << 0)
++#define KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE      (1u << 1)
++#define KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE   (1u << 2)
++#define KSU_HIDEAPP_FLAG_SELINUX_MASK       (1u << 3)
++#define KSU_HIDEAPP_FLAG_PROC_UID_HIDE      (1u << 4)
++#define KSU_HIDEAPP_FLAG_CMDLINE_SANITIZE   (1u << 5)
++#define KSU_HIDEAPP_FLAG_COVER_ISOLATED     (1u << 6)
++#define KSU_HIDEAPP_FLAGS_ALL \
++    (KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT | KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE | \
++     KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE   | KSU_HIDEAPP_FLAG_SELINUX_MASK  | \
++     KSU_HIDEAPP_FLAG_PROC_UID_HIDE      | KSU_HIDEAPP_FLAG_CMDLINE_SANITIZE | \
++     KSU_HIDEAPP_FLAG_COVER_ISOLATED)
++#define KSU_HIDEAPP_FLAGS_DEFAULT KSU_HIDEAPP_FLAGS_ALL
++
++struct ksu_extension_hideapps_cmd {
++    __u32 op;
++    __u32 flags;
++    __u32 uid;
++    __u32 buf_size;
++    __aligned_u64 arg;
++};
++
+ /* IOCTL command: one ioctl, extension handlers are enumerated above. */
+ static const __u32 KSU_IOCTL_EXTENSION =
+     _IOC(_IOC_READ | _IOC_WRITE, 'K', 300, sizeof(struct ksu_extension_cmd));
