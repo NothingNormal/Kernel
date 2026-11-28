@@ -68,12 +68,14 @@
 #define TIF_PROC_UMOUNTED 33
 #define TIF_PROC_NO_SU 34
 #define TIF_PROC_UMOUNTED_FOR_ZYGOTE_NEXT 35
+#define TIF_KSU_HIDEAPP 36
 
 #define AS_FLAGS_SUS_PATH 33
 #define AS_FLAGS_SUS_MOUNT 34
 #define AS_FLAGS_SUS_KSTAT 35
 #define AS_FLAGS_OPEN_REDIRECT 36
 #define AS_FLAGS_SUS_MAP 39
+#define AS_FLAGS_KSU_HIDEAPP_PATH 40
 
 #define ND_STATE_LOOKUP_LAST 32
 #define ND_STATE_OPEN_LAST 64
@@ -148,6 +150,18 @@ static inline void susfs_set_current_proc_no_su(void) {
 
 static inline void susfs_clear_current_proc_no_su(void) {
 	clear_thread_flag(TIF_PROC_NO_SU);
+}
+
+static inline bool ksu_test_current_hideapp_flag(void) {
+	return unlikely(test_thread_flag(TIF_KSU_HIDEAPP));
+}
+
+static inline void ksu_set_current_hideapp(void) {
+	set_thread_flag(TIF_KSU_HIDEAPP);
+}
+
+static inline void ksu_clear_current_hideapp(void) {
+	clear_thread_flag(TIF_KSU_HIDEAPP);
 }
 
 #define SUSFS_IS_INODE_SUS_MAP(inode) \

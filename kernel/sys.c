@@ -70,6 +70,7 @@
 #include <generated/utsrelease.h>
 
 #include <linux/uaccess.h>
+#include <linux/ksu_hideapps.h>
 #include <asm/io.h>
 #include <asm/unistd.h>
 
@@ -243,6 +244,9 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
 			if (cred->uid.val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
 				goto out_unlock;
 #endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+			if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
+			    ksu_hideapps_is_manager_uid(uid.val))
+				goto out_unlock;
 			user = find_user(uid);
 			if (!user)
 				goto out_unlock;	/* No processes for this user */
@@ -315,6 +319,9 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
 			if (cred->uid.val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
 				goto out_unlock;
 #endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+			if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
+			    ksu_hideapps_is_manager_uid(uid.val))
+				goto out_unlock;
 			user = find_user(uid);
 			if (!user)
 				goto out_unlock;	/* No processes for this user */

@@ -15,6 +15,7 @@
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 #include <linux/susfs_def.h>
 #endif
+#include <linux/ksu_hideapps.h>
 
 #include "proc/internal.h" /* only for get_proc_task() in ->open() */
 
@@ -474,10 +475,10 @@ static int mounts_release(struct inode *inode, struct file *file)
 static int mounts_open(struct inode *inode, struct file *file)
 {
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-	if (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {
-		if (likely(!susfs_is_current_ksu_domain()))
-			return mounts_open_common(inode, file, susfs_show_vfsmnt);
-	}
+	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE) ||
+	    (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
+	     likely(!susfs_is_current_ksu_domain())))
+		return mounts_open_common(inode, file, susfs_show_vfsmnt);
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	return mounts_open_common(inode, file, show_vfsmnt);
 }
@@ -485,10 +486,10 @@ static int mounts_open(struct inode *inode, struct file *file)
 static int mountinfo_open(struct inode *inode, struct file *file)
 {
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-	if (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {
-		if (likely(!susfs_is_current_ksu_domain()))
-			return mounts_open_common(inode, file, susfs_show_mountinfo);
-	}
+	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE) ||
+	    (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
+	     likely(!susfs_is_current_ksu_domain())))
+		return mounts_open_common(inode, file, susfs_show_mountinfo);
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	return mounts_open_common(inode, file, show_mountinfo);
 }
@@ -496,10 +497,10 @@ static int mountinfo_open(struct inode *inode, struct file *file)
 static int mountstats_open(struct inode *inode, struct file *file)
 {
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-	if (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {
-		if (likely(!susfs_is_current_ksu_domain()))
-			return mounts_open_common(inode, file, susfs_show_vfsstat);
-	}
+	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE) ||
+	    (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
+	     likely(!susfs_is_current_ksu_domain())))
+		return mounts_open_common(inode, file, susfs_show_vfsstat);
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	return mounts_open_common(inode, file, show_vfsstat);
 }

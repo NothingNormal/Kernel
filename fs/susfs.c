@@ -28,6 +28,7 @@
 #include <linux/hash.h>
 #include <linux/ratelimit.h>
 #include <linux/susfs.h>
+#include <linux/ksu_hideapps.h>
 #include "fuse/fuse_i.h"
 #include "mount.h"
 
@@ -55,6 +56,8 @@ static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 10);
 
 struct st_susfs_sus_type_hlist {
 	struct hlist_node                       node;
+	u32                                     type_value;
+	char                                    secctx[64];
 };
 
 int susfs_add_sus_type(const char *secctx, u32 type_value) {
@@ -64,10 +67,12 @@ int susfs_add_sus_type(const char *secctx, u32 type_value) {
 
 	mutex_lock(&susfs_mutex_lock_sus_type);
 	hash_for_each_possible_safe(SUS_TYPE_HLIST, tmp_entry, tmp_hlist_node, node, type_value) {
-		SUSFS_LOGE("secctx '%s', type_value '%u', was added before already\n",
-			secctx, type_value);
-		err = -EINVAL;
-		goto unlock;
+		if (tmp_entry->type_value == type_value) {
+			SUSFS_LOGE("secctx '%s', type_value '%u', was added before already\n",
+				secctx, type_value);
+			err = -EINVAL;
+			goto unlock;
+		}
 	}
 
 	new_entry = kzalloc(sizeof(struct st_susfs_sus_type_hlist), GFP_KERNEL);
@@ -75,6 +80,10 @@ int susfs_add_sus_type(const char *secctx, u32 type_value) {
 		err = -ENOMEM;
 		goto unlock;
 	}
+
+	new_entry->type_value = type_value;
+	if (secctx)
+		strscpy(new_entry->secctx, secctx, sizeof(new_entry->secctx));
 
 	hash_add_rcu(SUS_TYPE_HLIST, &new_entry->node, type_value);
 	SUSFS_LOGI_RL("secctx '%s', type '%u', has been added to SUS_TYPE_HLIST\n",
@@ -88,9 +97,30 @@ bool susfs_is_sus_type_rcu(u32 type_value) {
 	struct st_susfs_sus_type_hlist *entry = NULL;
 
 	hash_for_each_possible_rcu(SUS_TYPE_HLIST, entry, node, type_value) {
-		return true;
+		if (entry->type_value == type_value)
+			return true;
 	}
 	return false;
+}
+
+bool susfs_is_sus_type_name(const char *type_name, size_t len) {
+	struct st_susfs_sus_type_hlist *entry;
+	int bkt;
+	bool found = false;
+
+	if (!type_name || !len)
+		return false;
+
+	rcu_read_lock();
+	hash_for_each_rcu(SUS_TYPE_HLIST, bkt, entry, node) {
+		size_t elen = strnlen(entry->secctx, sizeof(entry->secctx));
+		if (elen == len && !memcmp(entry->secctx, type_name, len)) {
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
 }
 
 static DEFINE_MUTEX(susfs_mutex_lock_sus_avd_allowed_hlist);
@@ -159,6 +189,23 @@ int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 or
 unlock:
 	mutex_unlock(&susfs_mutex_lock_sus_avd_allowed_hlist);
 	return err;
+}
+
+bool susfs_get_orig_avd_allowed_rcu(u32 s_type, u32 t_type, u32 c_type, u32 *orig_allowed)
+{
+	struct susfs_sus_av_rule *entry;
+	u32 key = susfs_av_rule_hash(s_type, t_type, c_type);
+
+	hash_for_each_possible_rcu(SUS_AVD_ALLOWED_HLIST, entry, node, key) {
+		if (entry->s_type == s_type &&
+		    entry->t_type == t_type &&
+		    entry->c_type == c_type) {
+			if (orig_allowed)
+				*orig_allowed = entry->orig_avd_allowed;
+			return true;
+		}
+	}
+	return false;
 }
 
 /* sus_path */
@@ -302,6 +349,25 @@ static inline bool is_i_uid_not_allowed(uid_t i_uid) {
 /* - Please note that path inside /sdcard will be still visible to MediaProvider module,
  *   since the uid of path like /sdcard/TWRP will be the uid of your MediaProvider module.
  */
+static bool ksu_hideapp_is_inode_hidden(struct inode *inode)
+{
+	struct fuse_inode *fi;
+
+	if (!inode || !inode->i_mapping)
+		return false;
+	if (!ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE))
+		return false;
+	if (inode->i_sb && inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+		fi = get_fuse_inode(inode);
+		if (!fi || !fi->inode.i_mapping)
+			return false;
+		return unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &fi->inode.i_mapping->flags) &&
+				is_i_uid_not_allowed(fi->inode.i_uid.val));
+	}
+	return unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &inode->i_mapping->flags) &&
+			is_i_uid_not_allowed(inode->i_uid.val));
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 bool susfs_is_inode_sus_path(struct mnt_idmap* idmap, struct inode *inode)
 #else
@@ -309,6 +375,9 @@ bool susfs_is_inode_sus_path(struct inode *inode)
 #endif
 {
 	struct fuse_inode *fi = NULL;
+	if (ksu_hideapp_is_inode_hidden(inode)) {
+		return true;
+	}
 	if (!susfs_is_current_proc_umounted_app()) {
 		return false;
 	}
@@ -2166,6 +2235,7 @@ static void susfs_run_extra_works(struct work_struct *work) {
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	susfs_run_sus_path_loop();
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	ksu_hideapps_refresh_vfs_marks();
 }
 
 /* susfs_init */

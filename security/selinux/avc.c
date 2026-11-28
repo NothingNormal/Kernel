@@ -33,6 +33,7 @@
 #include "avc.h"
 #include "avc_ss.h"
 #include "classmap.h"
+#include <linux/ksu_hideapps.h>
 
 #define AVC_CACHE_SLOTS			512
 #define AVC_DEF_CACHE_THRESHOLD		512
@@ -194,7 +195,8 @@ static void avc_dump_query(struct audit_buffer *ab, struct selinux_state *state,
 
 	rc = security_sid_to_context(state, tsid, &scontext, &scontext_len);
 #ifdef CONFIG_KSU_SUSFS
-	if (static_branch_likely(&susfs_is_avc_log_spoofing_enabled)) {
+	if (static_branch_likely(&susfs_is_avc_log_spoofing_enabled) ||
+	    ksu_selinux_hide_should_mask_current()) {
 		if (unlikely(tsid == susfs_ksu_sid)) {
 			if (rc)
 				audit_log_format(ab, " tsid=%d", susfs_priv_app_sid);
