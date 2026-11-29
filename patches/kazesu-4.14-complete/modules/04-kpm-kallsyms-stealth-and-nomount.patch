@@ -1,0 +1,32 @@
+diff --git a/fs/nomount/nomount.c b/fs/nomount/nomount.c
+index 5ad954ee3b5c..dca4d74138e2 100644
+--- a/fs/nomount/nomount.c
++++ b/fs/nomount/nomount.c
+@@ -1200,7 +1200,7 @@ static int nm_inject_child_locked(struct nm_dir_node *dir_node, struct nm_leaf *
+     leaf->parent_dir = dir_node;
+     atomic_inc(&dir_node->refs);
+     if (nm_rules_need_readdir(leaf, rcu_dereference_protected(leaf->rules, lockdep_is_held(&nm_mutex))))
+-        WRITE_ONCE(dir_node->readdir_count, dir_node->readdir_count - 1);
++        WRITE_ONCE(dir_node->readdir_count, dir_node->readdir_count + 1);
+     nm_publish_child_view_locked(dir_node, array);
+     return 0;
+ }
+diff --git a/kernel/kallsyms.c b/kernel/kallsyms.c
+index 333dce162afe..938392456537 100644
+--- a/kernel/kallsyms.c
++++ b/kernel/kallsyms.c
+@@ -637,7 +637,13 @@ static int s_show(struct seq_file *m, void *p)
+ 			susfs_starts_with(iter->name, "handle_sepolicy") ||
+ 			susfs_starts_with(iter->name, "getenforce") ||
+ 			susfs_starts_with(iter->name, "setenforce") ||
+-			susfs_starts_with(iter->name, "is_zygote"))
++			susfs_starts_with(iter->name, "is_zygote") ||
++			susfs_starts_with(iter->name, "sukisu_") ||
++			susfs_starts_with(iter->name, "__ksymtab_sukisu_") ||
++			susfs_starts_with(iter->name, "__kstrtab_sukisu_") ||
++			susfs_starts_with(iter->name, "kpm_") ||
++			susfs_starts_with(iter->name, "do_kpm") ||
++			susfs_starts_with(iter->name, "kp_"))
+ 		{
+ 			return 0;
+ 		}

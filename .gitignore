@@ -92,6 +92,8 @@ patches-*
 # quilt's files
 /patches/*
 !/patches/kazesu-4.14-complete/
+!/patches/kazesu-4.14-complete/*.patch
+!/patches/kazesu-4.14-complete/modules/*.patch
 series
 
 # cscope files

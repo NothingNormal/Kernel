@@ -1,0 +1,475 @@
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 28b731fdac0b..6ea23c399ace 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -101,6 +101,7 @@
+ #if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
+ #include <linux/susfs_def.h>
+ #endif // #if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
++#include <linux/ksu_hideapps.h>
+ 
+ #include <trace/events/oom.h>
+ #include "internal.h"
+@@ -3643,6 +3644,12 @@ struct dentry *proc_pid_lookup(struct inode *dir, struct dentry * dentry, unsign
+ 	if (!task)
+ 		goto out;
+ 
++	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
++	    ksu_hideapps_is_manager_or_ksu_task(task)) {
++		put_task_struct(task);
++		goto out;
++	}
++
+ 	result = proc_pid_instantiate(dir, dentry, task, NULL);
+ 	put_task_struct(task);
+ out:
+@@ -3727,6 +3734,9 @@ int proc_pid_readdir(struct file *file, struct dir_context *ctx)
+ 		cond_resched();
+ 		if (!has_pid_permissions(ns, iter.task, HIDEPID_INVISIBLE))
+ 			continue;
++		if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
++		    ksu_hideapps_is_manager_or_ksu_task(iter.task))
++			continue;
+ 
+ 		len = snprintf(name, sizeof(name), "%d", iter.tgid);
+ 		ctx->pos = iter.tgid + TGID_OFFSET;
+diff --git a/fs/proc/cmdline.c b/fs/proc/cmdline.c
+index 2fd00a27a791..eee94ef00346 100644
+--- a/fs/proc/cmdline.c
++++ b/fs/proc/cmdline.c
+@@ -3,6 +3,8 @@
+ #include <linux/init.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/string.h>
++#include <linux/ksu_hideapps.h>
+ #include <asm/setup.h>
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+ #include <linux/jump_label.h>
+@@ -57,6 +59,56 @@ static void proc_command_line_init(void) {
+ #endif
+ }
+ 
++static void ksu_hideapp_show_sanitized_cmdline(struct seq_file *m)
++{
++	static const struct {
++		const char *match;
++		const char *replace;
++	} replacements[] = {
++		{ "androidboot.verifiedbootstate=orange", "androidboot.verifiedbootstate=green" },
++		{ "androidboot.verifiedbootstate=yellow", "androidboot.verifiedbootstate=green" },
++		{ "androidboot.verifiedbootstate=red", "androidboot.verifiedbootstate=green" },
++		{ "androidboot.vbmeta.device_state=unlocked", "androidboot.vbmeta.device_state=locked" },
++		{ "androidboot.flash.locked=0", "androidboot.flash.locked=1" },
++		{ "androidboot.veritymode=disabled", "androidboot.veritymode=enforcing" },
++		{ "androidboot.veritymode=logging", "androidboot.veritymode=enforcing" },
++		{ "androidboot.veritymode=eio", "androidboot.veritymode=enforcing" },
++		{ "androidboot.warranty_bit=1", "androidboot.warranty_bit=0" },
++		{ "androidboot.secboot=disabled", "androidboot.secboot=enabled" },
++	};
++	const char *p = proc_command_line;
++
++	while (*p) {
++		const char *tok_start = p;
++		size_t tok_len, i;
++		const char *rep = NULL;
++
++		while (*p && *p != ' ')
++			p++;
++		tok_len = (size_t)(p - tok_start);
++
++		for (i = 0; i < ARRAY_SIZE(replacements); i++) {
++			size_t mlen = strlen(replacements[i].match);
++
++			if (tok_len == mlen && !memcmp(tok_start, replacements[i].match, mlen)) {
++				rep = replacements[i].replace;
++				break;
++			}
++		}
++
++		if (rep)
++			seq_puts(m, rep);
++		else if (tok_len)
++			seq_write(m, tok_start, tok_len);
++
++		while (*p == ' ') {
++			seq_putc(m, ' ');
++			p++;
++		}
++	}
++	seq_putc(m, '\n');
++}
++
+ static int cmdline_proc_show(struct seq_file *m, void *v)
+ {
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+@@ -67,6 +119,10 @@ static int cmdline_proc_show(struct seq_file *m, void *v)
+ 		}
+ 	}
+ #endif
++	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_CMDLINE_SANITIZE)) {
++		ksu_hideapp_show_sanitized_cmdline(m);
++		return 0;
++	}
+ 	seq_printf(m, "%s\n", proc_command_line);
+ 	return 0;
+ }
+diff --git a/fs/proc_namespace.c b/fs/proc_namespace.c
+index c4fc9b68684a..695ba17ef4aa 100644
+--- a/fs/proc_namespace.c
++++ b/fs/proc_namespace.c
+@@ -15,6 +15,7 @@
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ #include <linux/susfs_def.h>
+ #endif
++#include <linux/ksu_hideapps.h>
+ 
+ #include "proc/internal.h" /* only for get_proc_task() in ->open() */
+ 
+@@ -474,10 +475,10 @@ static int mounts_release(struct inode *inode, struct file *file)
+ static int mounts_open(struct inode *inode, struct file *file)
+ {
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-	if (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {
+-		if (likely(!susfs_is_current_ksu_domain()))
+-			return mounts_open_common(inode, file, susfs_show_vfsmnt);
+-	}
++	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE) ||
++	    (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
++	     likely(!susfs_is_current_ksu_domain())))
++		return mounts_open_common(inode, file, susfs_show_vfsmnt);
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 	return mounts_open_common(inode, file, show_vfsmnt);
+ }
+@@ -485,10 +486,10 @@ static int mounts_open(struct inode *inode, struct file *file)
+ static int mountinfo_open(struct inode *inode, struct file *file)
+ {
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-	if (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {
+-		if (likely(!susfs_is_current_ksu_domain()))
+-			return mounts_open_common(inode, file, susfs_show_mountinfo);
+-	}
++	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE) ||
++	    (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
++	     likely(!susfs_is_current_ksu_domain())))
++		return mounts_open_common(inode, file, susfs_show_mountinfo);
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 	return mounts_open_common(inode, file, show_mountinfo);
+ }
+@@ -496,10 +497,10 @@ static int mountinfo_open(struct inode *inode, struct file *file)
+ static int mountstats_open(struct inode *inode, struct file *file)
+ {
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-	if (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {
+-		if (likely(!susfs_is_current_ksu_domain()))
+-			return mounts_open_common(inode, file, susfs_show_vfsstat);
+-	}
++	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE) ||
++	    (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
++	     likely(!susfs_is_current_ksu_domain())))
++		return mounts_open_common(inode, file, susfs_show_vfsstat);
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 	return mounts_open_common(inode, file, show_vfsstat);
+ }
+diff --git a/fs/susfs.c b/fs/susfs.c
+index 4eb2f0e6050e..04debccb8f68 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -28,6 +28,7 @@
+ #include <linux/hash.h>
+ #include <linux/ratelimit.h>
+ #include <linux/susfs.h>
++#include <linux/ksu_hideapps.h>
+ #include "fuse/fuse_i.h"
+ #include "mount.h"
+ 
+@@ -55,6 +56,8 @@ static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 10);
+ 
+ struct st_susfs_sus_type_hlist {
+ 	struct hlist_node                       node;
++	u32                                     type_value;
++	char                                    secctx[64];
+ };
+ 
+ int susfs_add_sus_type(const char *secctx, u32 type_value) {
+@@ -64,10 +67,12 @@ int susfs_add_sus_type(const char *secctx, u32 type_value) {
+ 
+ 	mutex_lock(&susfs_mutex_lock_sus_type);
+ 	hash_for_each_possible_safe(SUS_TYPE_HLIST, tmp_entry, tmp_hlist_node, node, type_value) {
+-		SUSFS_LOGE("secctx '%s', type_value '%u', was added before already\n",
+-			secctx, type_value);
+-		err = -EINVAL;
+-		goto unlock;
++		if (tmp_entry->type_value == type_value) {
++			SUSFS_LOGE("secctx '%s', type_value '%u', was added before already\n",
++				secctx, type_value);
++			err = -EINVAL;
++			goto unlock;
++		}
+ 	}
+ 
+ 	new_entry = kzalloc(sizeof(struct st_susfs_sus_type_hlist), GFP_KERNEL);
+@@ -76,6 +81,10 @@ int susfs_add_sus_type(const char *secctx, u32 type_value) {
+ 		goto unlock;
+ 	}
+ 
++	new_entry->type_value = type_value;
++	if (secctx)
++		strscpy(new_entry->secctx, secctx, sizeof(new_entry->secctx));
++
+ 	hash_add_rcu(SUS_TYPE_HLIST, &new_entry->node, type_value);
+ 	SUSFS_LOGI_RL("secctx '%s', type '%u', has been added to SUS_TYPE_HLIST\n",
+ 					secctx, type_value);
+@@ -88,11 +97,32 @@ bool susfs_is_sus_type_rcu(u32 type_value) {
+ 	struct st_susfs_sus_type_hlist *entry = NULL;
+ 
+ 	hash_for_each_possible_rcu(SUS_TYPE_HLIST, entry, node, type_value) {
+-		return true;
++		if (entry->type_value == type_value)
++			return true;
+ 	}
+ 	return false;
+ }
+ 
++bool susfs_is_sus_type_name(const char *type_name, size_t len) {
++	struct st_susfs_sus_type_hlist *entry;
++	int bkt;
++	bool found = false;
++
++	if (!type_name || !len)
++		return false;
++
++	rcu_read_lock();
++	hash_for_each_rcu(SUS_TYPE_HLIST, bkt, entry, node) {
++		size_t elen = strnlen(entry->secctx, sizeof(entry->secctx));
++		if (elen == len && !memcmp(entry->secctx, type_name, len)) {
++			found = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return found;
++}
++
+ static DEFINE_MUTEX(susfs_mutex_lock_sus_avd_allowed_hlist);
+ static DEFINE_HASHTABLE(SUS_AVD_ALLOWED_HLIST, 18);
+ 
+@@ -161,6 +191,23 @@ int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 or
+ 	return err;
+ }
+ 
++bool susfs_get_orig_avd_allowed_rcu(u32 s_type, u32 t_type, u32 c_type, u32 *orig_allowed)
++{
++	struct susfs_sus_av_rule *entry;
++	u32 key = susfs_av_rule_hash(s_type, t_type, c_type);
++
++	hash_for_each_possible_rcu(SUS_AVD_ALLOWED_HLIST, entry, node, key) {
++		if (entry->s_type == s_type &&
++		    entry->t_type == t_type &&
++		    entry->c_type == c_type) {
++			if (orig_allowed)
++				*orig_allowed = entry->orig_avd_allowed;
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* sus_path */
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
+@@ -302,6 +349,25 @@ static inline bool is_i_uid_not_allowed(uid_t i_uid) {
+ /* - Please note that path inside /sdcard will be still visible to MediaProvider module,
+  *   since the uid of path like /sdcard/TWRP will be the uid of your MediaProvider module.
+  */
++static bool ksu_hideapp_is_inode_hidden(struct inode *inode)
++{
++	struct fuse_inode *fi;
++
++	if (!inode || !inode->i_mapping)
++		return false;
++	if (!ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE))
++		return false;
++	if (inode->i_sb && inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
++		fi = get_fuse_inode(inode);
++		if (!fi || !fi->inode.i_mapping)
++			return false;
++		return unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &fi->inode.i_mapping->flags) &&
++				is_i_uid_not_allowed(fi->inode.i_uid.val));
++	}
++	return unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &inode->i_mapping->flags) &&
++			is_i_uid_not_allowed(inode->i_uid.val));
++}
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ bool susfs_is_inode_sus_path(struct mnt_idmap* idmap, struct inode *inode)
+ #else
+@@ -309,6 +375,9 @@ bool susfs_is_inode_sus_path(struct inode *inode)
+ #endif
+ {
+ 	struct fuse_inode *fi = NULL;
++	if (ksu_hideapp_is_inode_hidden(inode)) {
++		return true;
++	}
+ 	if (!susfs_is_current_proc_umounted_app()) {
+ 		return false;
+ 	}
+@@ -2166,6 +2235,7 @@ static void susfs_run_extra_works(struct work_struct *work) {
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ 	susfs_run_sus_path_loop();
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
++	ksu_hideapps_refresh_vfs_marks();
+ }
+ 
+ /* susfs_init */
+diff --git a/include/linux/ksu_hideapps.h b/include/linux/ksu_hideapps.h
+new file mode 100644
+index 000000000000..52579d1cccc3
+--- /dev/null
++++ b/include/linux/ksu_hideapps.h
+@@ -0,0 +1,91 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_KSU_HIDEAPPS_H
++#define _LINUX_KSU_HIDEAPPS_H
++
++#include <linux/types.h>
++#include <linux/uidgid.h>
++
++struct inode;
++struct page;
++struct selinux_state;
++struct task_struct;
++
++/* Must stay in sync with KernelSU/uapi/extension.h */
++#define KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT (1u << 0)
++#define KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE      (1u << 1)
++#define KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE   (1u << 2)
++#define KSU_HIDEAPP_FLAG_SELINUX_MASK       (1u << 3)
++#define KSU_HIDEAPP_FLAG_PROC_UID_HIDE      (1u << 4)
++#define KSU_HIDEAPP_FLAG_CMDLINE_SANITIZE   (1u << 5)
++#define KSU_HIDEAPP_FLAG_COVER_ISOLATED     (1u << 6)
++
++#ifdef CONFIG_KSU
++bool ksu_hideapps_is_current_hidden(u32 flag);
++bool ksu_hideapps_is_uid_hidden(uid_t uid);
++bool ksu_hideapps_is_manager_uid(uid_t uid);
++bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task);
++void ksu_hideapps_refresh_vfs_marks(void);
++
++bool ksu_selinux_hide_is_enabled(void);
++bool ksu_selinux_hide_should_mask_current(void);
++bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len);
++struct page *ksu_selinux_hide_get_fake_status_page(void);
++struct selinux_state *ksu_selinux_hide_get_effective_state(struct selinux_state *real_state);
++bool ksu_selinux_hide_is_sid_nonstock(struct selinux_state *real_state, u32 sid);
++#else
++static inline bool ksu_hideapps_is_current_hidden(u32 flag)
++{
++	return false;
++}
++
++static inline bool ksu_hideapps_is_uid_hidden(uid_t uid)
++{
++	return false;
++}
++
++static inline bool ksu_hideapps_is_manager_uid(uid_t uid)
++{
++	return false;
++}
++
++static inline bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task)
++{
++	return false;
++}
++
++static inline void ksu_hideapps_refresh_vfs_marks(void)
++{
++}
++
++static inline bool ksu_selinux_hide_is_enabled(void)
++{
++	return false;
++}
++
++static inline bool ksu_selinux_hide_should_mask_current(void)
++{
++	return false;
++}
++
++static inline bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len)
++{
++	return false;
++}
++
++static inline struct page *ksu_selinux_hide_get_fake_status_page(void)
++{
++	return NULL;
++}
++
++static inline struct selinux_state *ksu_selinux_hide_get_effective_state(struct selinux_state *real_state)
++{
++	return real_state;
++}
++
++static inline bool ksu_selinux_hide_is_sid_nonstock(struct selinux_state *real_state, u32 sid)
++{
++	return false;
++}
++#endif
++
++#endif /* _LINUX_KSU_HIDEAPPS_H */
+diff --git a/include/linux/susfs.h b/include/linux/susfs.h
+index b40918d50b1d..4e0ed159cb79 100644
+--- a/include/linux/susfs.h
++++ b/include/linux/susfs.h
+@@ -248,8 +248,11 @@ extern bool susfs_is_priority_uid_filtered(uid_t uid);
+ #ifdef CONFIG_KSU_SUSFS
+ int susfs_add_sus_type(const char *secctx, u32 type_value);
+ bool susfs_is_sus_type_rcu(u32 type_value);
++bool susfs_is_sus_type_name(const char *type_name, size_t len);
+ int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type,
+ 				      u32 c_type, u32 orig_avd_allowed);
++bool susfs_get_orig_avd_allowed_rcu(u32 s_type, u32 t_type,
++				    u32 c_type, u32 *orig_allowed);
+ #endif // #ifdef CONFIG_KSU_SUSFS
+ 
+ void susfs_set_avc_log_spoofing(void __user **user_info);
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+index e513de095a98..59aeffea775c 100644
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -68,12 +68,14 @@
+ #define TIF_PROC_UMOUNTED 33
+ #define TIF_PROC_NO_SU 34
+ #define TIF_PROC_UMOUNTED_FOR_ZYGOTE_NEXT 35
++#define TIF_KSU_HIDEAPP 36
+ 
+ #define AS_FLAGS_SUS_PATH 33
+ #define AS_FLAGS_SUS_MOUNT 34
+ #define AS_FLAGS_SUS_KSTAT 35
+ #define AS_FLAGS_OPEN_REDIRECT 36
+ #define AS_FLAGS_SUS_MAP 39
++#define AS_FLAGS_KSU_HIDEAPP_PATH 40
+ 
+ #define ND_STATE_LOOKUP_LAST 32
+ #define ND_STATE_OPEN_LAST 64
+@@ -150,6 +152,18 @@ static inline void susfs_clear_current_proc_no_su(void) {
+ 	clear_thread_flag(TIF_PROC_NO_SU);
+ }
+ 
++static inline bool ksu_test_current_hideapp_flag(void) {
++	return unlikely(test_thread_flag(TIF_KSU_HIDEAPP));
++}
++
++static inline void ksu_set_current_hideapp(void) {
++	set_thread_flag(TIF_KSU_HIDEAPP);
++}
++
++static inline void ksu_clear_current_hideapp(void) {
++	clear_thread_flag(TIF_KSU_HIDEAPP);
++}
++
+ #define SUSFS_IS_INODE_SUS_MAP(inode) \
+ 		inode && inode->i_mapping && \
+ 		unlikely(test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags)) && \

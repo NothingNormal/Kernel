@@ -1,0 +1,124 @@
+diff --git a/kazezygiskd/src/mount.rs b/kazezygiskd/src/mount.rs
+index 6614cf0..00806ba 100644
+--- a/kazezygiskd/src/mount.rs
++++ b/kazezygiskd/src/mount.rs
+@@ -206,9 +206,16 @@ impl MountNamespaceManager {
+         for info in mount_infos {
+             let path_str = info.mount_point.to_str().unwrap_or("");
+             let mount_source_str = info.mount_source.as_deref();
++            let has_adb_super_opt = info.super_options.iter().any(|(k, v)| {
++                k.contains("/data/adb/")
++                    || v.as_deref().map_or(false, |val| val.contains("/data/adb/"))
++            });
+ 
+             let should_unmount = info.root.starts_with("/adb/modules")
++                || info.root.starts_with("/adb/ksu/kaze_mount")
+                 || path_str.starts_with("/data/adb/modules")
++                || path_str.starts_with("/data/adb/ksu/kaze_mount")
++                || has_adb_super_opt
+                 || mount_source_str.map_or(false, |source| root_sources.contains(&source))
+                 || (ksu_module_source.is_some() && info.mount_source == ksu_module_source);
+ 
+diff --git a/kazezygiskd/src/utils.rs b/kazezygiskd/src/utils.rs
+index 60bedd5..9ab0a63 100644
+--- a/kazezygiskd/src/utils.rs
++++ b/kazezygiskd/src/utils.rs
+@@ -12,10 +12,9 @@ use rustix::net::{
+     AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
+ };
+ use rustix::thread as rustix_thread;
+-use std::ffi::{CString, c_char};
++use std::ffi::{CString, c_char, c_void};
+ use std::os::fd::AsRawFd;
+ use std::os::unix::net::{UnixListener, UnixStream};
+-use std::process::Command;
+ use std::{
+     fs,
+     io::{Read, Write},
+@@ -179,15 +178,32 @@ pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
+     let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+     bind(&socket, &addr)?;
+     listen(&socket, 10)?; // Backlog of 10
+-    // Label the socket so the zygote domain may connect on enforcing-SELinux devices.
+-    Command::new("chcon")
+-        .arg("u:object_r:zygisk_file:s0")
+-        .arg(path)
+-        .status()?;
++    // Label the socket directly via lsetxattr so the zygote domain may connect on
++    // enforcing-SELinux devices without depending on an external `chcon` binary/PATH.
++    let c_path = CString::new(path)?;
++    let attr = CString::new("security.selinux")?;
++    let ctx = CString::new("u:object_r:zygisk_file:s0")?;
++    let ctx_bytes = ctx.as_bytes_with_nul();
++    let ret = unsafe {
++        libc::lsetxattr(
++            c_path.as_ptr(),
++            attr.as_ptr(),
++            ctx_bytes.as_ptr() as *const c_void,
++            ctx_bytes.len(),
++            0,
++        )
++    };
++    if ret != 0 {
++        let err = std::io::Error::last_os_error();
++        log::warn!("lsetxattr(security.selinux) on {path} failed: {err}");
++    }
+     // Open by DAC, so a late-injected system_server can reach the socket as uid 1000.
+     // This is not the gate: access is controlled by the `zygisk_file` label above on an
+     // enforcing device, and by the per-action SO_PEERCRED checks in `handle_connection`.
+-    Command::new("chmod").arg("777").arg(path).status()?;
++    let chmod_ret = unsafe { libc::chmod(c_path.as_ptr(), 0o777) };
++    if chmod_ret != 0 {
++        return Err(std::io::Error::last_os_error().into());
++    }
+     Ok(UnixListener::from(socket))
+ }
+ 
+diff --git a/loader/src/injector/unmount.cpp b/loader/src/injector/unmount.cpp
+index fee492c..9aba1b9 100644
+--- a/loader/src/injector/unmount.cpp
++++ b/loader/src/injector/unmount.cpp
+@@ -168,7 +168,10 @@ std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round) {
+     for (const auto& info : mount_infos) {
+         const bool should_unmount =
+             starts_with(info.root, "/adb/modules") ||
+-            starts_with(info.target, "/data/adb/modules") || 
++            starts_with(info.root, "/adb/ksu/kaze_mount") ||
++            starts_with(info.target, "/data/adb/modules") ||
++            starts_with(info.target, "/data/adb/ksu/kaze_mount") ||
++            (info.fs_options.find("/data/adb/") != std::string::npos) ||
+             (info.source == mount_source_name) ||
+             (!kernel_su_module_source.empty() && info.source == kernel_su_module_source);
+ 
+diff --git a/module/src/sepolicy.rule b/module/src/sepolicy.rule
+index 6640ea5..974fa2c 100644
+--- a/module/src/sepolicy.rule
++++ b/module/src/sepolicy.rule
+@@ -20,6 +20,8 @@ allow zygote unlabeled file {read open}
+ allow zygote zygote capability sys_chroot
+ allow zygote su dir search
+ allow zygote su {lnk_file file} read
++allow zygote ksu dir search
++allow zygote ksu {lnk_file file} read
+ 
+ allow zygote zygote process execmem
+ allow system_server system_server process execmem
+@@ -28,8 +30,10 @@ allow zygote appdomain_tmpfs file *
+ allow domain tmpfs file {open getattr map read execute}
+ allow zygote magisk memfd_file {getattr read write map execute}
+ allow zygote su memfd_file {getattr read write map execute}
++allow zygote ksu memfd_file {getattr read write map execute}
+ allow domain magisk memfd_file {getattr read write map execute}
+ allow domain su memfd_file {getattr read write map execute}
++allow domain ksu memfd_file {getattr read write map execute}
+ allow zygote proc file *
+ allow zygote nsfs file *
+ 
+@@ -44,6 +48,7 @@ allow zygote nsfs file *
+ allow system_server tmpfs file {getattr read write map execute}
+ allow system_server magisk memfd_file {getattr read write map execute}
+ allow system_server su memfd_file {getattr read write map execute}
++allow system_server ksu memfd_file {getattr read write map execute}
+ 
+ # The JIT cache the injected library creates for itself is labelled after its creator, so
+ # in system_server it is system_server_tmpfs rather than the tmpfs above.
