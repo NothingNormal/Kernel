@@ -226,7 +226,7 @@ static ssize_t sel_read_handle_unknown(struct file *filp, char __user *buf,
 					size_t count, loff_t *ppos)
 {
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char tmpbuf[TMPBUFLEN];
 	ssize_t length;
 	ino_t ino = file_inode(filp)->i_ino;
@@ -425,11 +425,12 @@ static ssize_t sel_read_mls(struct file *filp, char __user *buf,
 				size_t count, loff_t *ppos)
 {
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char tmpbuf[TMPBUFLEN];
 	ssize_t length;
 
 	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
-			   security_mls_enabled(fsi->state));
+			   security_mls_enabled(state));
 	return simple_read_from_buffer(buf, count, ppos, tmpbuf, length);
 }
 
@@ -446,7 +447,7 @@ struct policy_load_memory {
 static int sel_open_policy(struct inode *inode, struct file *filp)
 {
 	struct selinux_fs_info *fsi = inode->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	struct policy_load_memory *plm = NULL;
 	int rc;
 
@@ -721,12 +722,12 @@ static void ksu_sel_mask_avd(struct selinux_state *state, u32 ssid, u32 tsid,
 static ssize_t sel_write_context(struct file *file, char *buf, size_t size)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *canon = NULL;
 	u32 sid, len;
 	ssize_t length;
 #ifdef CONFIG_KSU
-	bool mask = ksu_selinux_hide_should_mask_current();
+	bool fallback_mask = (state == fsi->state) && ksu_selinux_hide_should_mask_current();
 #endif
 
 	length = avc_has_perm(&selinux_state,
@@ -736,7 +737,7 @@ static ssize_t sel_write_context(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (mask && ksu_selinux_hide_is_ctx_hidden(buf, size)) {
+	if (fallback_mask && ksu_selinux_hide_is_ctx_hidden(buf, size)) {
 		length = -EINVAL;
 		goto out;
 	}
@@ -747,7 +748,7 @@ static ssize_t sel_write_context(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (mask && ksu_sel_sid_is_hidden(state, sid)) {
+	if (fallback_mask && ksu_sel_sid_is_hidden(state, sid)) {
 		length = -EINVAL;
 		goto out;
 	}
@@ -838,7 +839,7 @@ static ssize_t sel_write_validatetrans(struct file *file,
 					size_t count, loff_t *ppos)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *oldcon = NULL, *newcon = NULL, *taskcon = NULL;
 	char *req = NULL;
 	u32 osid, nsid, tsid;
@@ -980,12 +981,15 @@ static const struct file_operations transaction_ops = {
 static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *scon = NULL, *tcon = NULL;
 	u32 ssid, tsid;
 	u16 tclass;
 	struct av_decision avd;
 	ssize_t length;
+#ifdef CONFIG_KSU
+	bool fallback_mask = (state == fsi->state) && ksu_selinux_hide_should_mask_current();
+#endif
 
 	length = avc_has_perm(&selinux_state,
 			      current_sid(), SECINITSID_SECURITY,
@@ -1008,7 +1012,7 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current()) {
+	if (fallback_mask) {
 		if (ksu_selinux_hide_is_ctx_hidden(scon, strlen(scon)) ||
 		    ksu_selinux_hide_is_ctx_hidden(tcon, strlen(tcon))) {
 			length = -EINVAL;
@@ -1026,7 +1030,7 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current() &&
+	if (fallback_mask &&
 	    (ksu_sel_sid_is_hidden(state, ssid) || ksu_sel_sid_is_hidden(state, tsid))) {
 		length = -EINVAL;
 		goto out;
@@ -1036,7 +1040,7 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 	security_compute_av_user(state, ssid, tsid, tclass, &avd);
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current())
+	if (fallback_mask)
 		ksu_sel_mask_avd(state, ssid, tsid, tclass, &avd);
 #endif
 
@@ -1063,7 +1067,7 @@ static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size
 static ssize_t sel_write_create(struct file *file, char *buf, size_t size)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *scon = NULL, *tcon = NULL;
 	char *namebuf = NULL, *objname = NULL;
 	u32 ssid, tsid, newsid;
@@ -1131,7 +1135,7 @@ static ssize_t sel_write_create(struct file *file, char *buf, size_t size)
 	}
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current() &&
+	if (state == fsi->state && ksu_selinux_hide_should_mask_current() &&
 	    (ksu_selinux_hide_is_ctx_hidden(scon, strlen(scon)) ||
 	     ksu_selinux_hide_is_ctx_hidden(tcon, strlen(tcon)))) {
 		length = -EINVAL;
@@ -1176,7 +1180,7 @@ out:
 static ssize_t sel_write_relabel(struct file *file, char *buf, size_t size)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *scon = NULL, *tcon = NULL;
 	u32 ssid, tsid, newsid;
 	u16 tclass;
@@ -1206,7 +1210,7 @@ static ssize_t sel_write_relabel(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current() &&
+	if (state == fsi->state && ksu_selinux_hide_should_mask_current() &&
 	    (ksu_selinux_hide_is_ctx_hidden(scon, strlen(scon)) ||
 	     ksu_selinux_hide_is_ctx_hidden(tcon, strlen(tcon)))) {
 		length = -EINVAL;
@@ -1246,7 +1250,7 @@ out:
 static ssize_t sel_write_user(struct file *file, char *buf, size_t size)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *con = NULL, *user = NULL, *ptr;
 	u32 sid, *sids = NULL;
 	ssize_t length;
@@ -1276,7 +1280,7 @@ static ssize_t sel_write_user(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current() &&
+	if (state == fsi->state && ksu_selinux_hide_should_mask_current() &&
 	    ksu_selinux_hide_is_ctx_hidden(con, strlen(con))) {
 		length = -EINVAL;
 		goto out;
@@ -1319,7 +1323,7 @@ out:
 static ssize_t sel_write_member(struct file *file, char *buf, size_t size)
 {
 	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
-	struct selinux_state *state = fsi->state;
+	struct selinux_state *state = ksu_selinux_hide_get_effective_state(fsi->state);
 	char *scon = NULL, *tcon = NULL;
 	u32 ssid, tsid, newsid;
 	u16 tclass;
@@ -1349,7 +1353,7 @@ static ssize_t sel_write_member(struct file *file, char *buf, size_t size)
 		goto out;
 
 #ifdef CONFIG_KSU
-	if (ksu_selinux_hide_should_mask_current() &&
+	if (state == fsi->state && ksu_selinux_hide_should_mask_current() &&
 	    (ksu_selinux_hide_is_ctx_hidden(scon, strlen(scon)) ||
 	     ksu_selinux_hide_is_ctx_hidden(tcon, strlen(tcon)))) {
 		length = -EINVAL;

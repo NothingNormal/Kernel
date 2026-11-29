@@ -3326,12 +3326,32 @@ static int selinux_inode_setxattr(struct dentry *dentry, const char *name,
 	if (rc)
 		return rc;
 
-	if (ksu_selinux_hide_should_mask_current() &&
-	    ksu_selinux_hide_is_ctx_hidden((const char *)value, size))
-		rc = -EINVAL;
-	else
+	if (ksu_selinux_hide_should_mask_current()) {
+		struct selinux_state *eff_state =
+			ksu_selinux_hide_get_effective_state(&selinux_state);
+
+		if (eff_state != &selinux_state) {
+			u32 stock_sid;
+
+			rc = security_context_to_sid(eff_state, value, size,
+						     &stock_sid, GFP_KERNEL);
+			if (!rc)
+				rc = security_context_to_sid(&selinux_state,
+							     value, size,
+							     &newsid,
+							     GFP_KERNEL);
+		} else if (ksu_selinux_hide_is_ctx_hidden((const char *)value,
+							  size)) {
+			rc = -EINVAL;
+		} else {
+			rc = security_context_to_sid(&selinux_state, value,
+						     size, &newsid,
+						     GFP_KERNEL);
+		}
+	} else {
 		rc = security_context_to_sid(&selinux_state, value, size, &newsid,
 					     GFP_KERNEL);
+	}
 	if (rc == -EINVAL) {
 		if (!has_cap_mac_admin(true)) {
 			struct audit_buffer *ab;
@@ -3474,6 +3494,21 @@ static int selinux_inode_getsecurity(struct inode *inode, const char *name, void
 	 * in-core context value, not a denial.
 	 */
 	isec = inode_security(inode);
+#ifdef CONFIG_KSU
+	if (ksu_selinux_hide_should_mask_current() &&
+	    ksu_selinux_hide_is_sid_nonstock(&selinux_state, isec->sid)) {
+		static const char stock_file_ctx[] = "u:object_r:system_file:s0";
+
+		size = sizeof(stock_file_ctx);
+		if (alloc) {
+			context = kmemdup(stock_file_ctx, size, GFP_KERNEL);
+			if (!context)
+				return -ENOMEM;
+			*buffer = context;
+		}
+		return size;
+	}
+#endif
 	if (has_cap_mac_admin(false))
 		error = security_sid_to_context_force(&selinux_state,
 						      isec->sid, &context,
@@ -6152,6 +6187,19 @@ static int selinux_getprocattr(struct task_struct *p,
 	if (!sid)
 		return 0;
 
+#ifdef CONFIG_KSU
+	if (ksu_selinux_hide_should_mask_current() &&
+	    ksu_selinux_hide_is_sid_nonstock(&selinux_state, sid)) {
+		static const char stock_proc_ctx[] = "u:r:kernel:s0";
+		char *spoof = kmemdup(stock_proc_ctx, sizeof(stock_proc_ctx),
+				      GFP_KERNEL);
+		if (!spoof)
+			return -ENOMEM;
+		*value = spoof;
+		return sizeof(stock_proc_ctx);
+	}
+#endif
+
 	error = security_sid_to_context(&selinux_state, sid, value, &len);
 	if (error)
 		return error;
@@ -6204,12 +6252,35 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
 			str[size-1] = 0;
 			size--;
 		}
-		if (ksu_selinux_hide_should_mask_current() &&
-		    ksu_selinux_hide_is_ctx_hidden((const char *)value, size))
-			error = -EINVAL;
-		else
-			error = security_context_to_sid(&selinux_state, value, size,
-							&sid, GFP_KERNEL);
+		if (ksu_selinux_hide_should_mask_current()) {
+			struct selinux_state *eff_state =
+				ksu_selinux_hide_get_effective_state(&selinux_state);
+
+			if (eff_state != &selinux_state) {
+				u32 stock_sid;
+
+				error = security_context_to_sid(eff_state,
+								value, size,
+								&stock_sid,
+								GFP_KERNEL);
+				if (!error)
+					error = security_context_to_sid(
+						&selinux_state, value, size,
+						&sid, GFP_KERNEL);
+			} else if (ksu_selinux_hide_is_ctx_hidden(
+					(const char *)value, size)) {
+				error = -EINVAL;
+			} else {
+				error = security_context_to_sid(&selinux_state,
+								value, size,
+								&sid,
+								GFP_KERNEL);
+			}
+		} else {
+			error = security_context_to_sid(&selinux_state, value,
+							size, &sid,
+							GFP_KERNEL);
+		}
 		if (error == -EINVAL && !strcmp(name, "fscreate")) {
 			if (!has_cap_mac_admin(true)) {
 				struct audit_buffer *ab;

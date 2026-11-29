@@ -2125,6 +2125,148 @@ static void security_load_policycaps(struct selinux_state *state)
 static int security_preserve_bools(struct selinux_state *state,
 				   struct policydb *newpolicydb);
 
+#ifdef CONFIG_KSU
+#define KSU_STOCK_MAX_HIDDEN_TYPES 8
+static struct selinux_state ksu_stock_selinux_state;
+static struct selinux_ss ksu_stock_selinux_ss;
+static u32 ksu_stock_max_type_id __read_mostly;
+static u32 ksu_stock_hidden_type_ids[KSU_STOCK_MAX_HIDDEN_TYPES] __read_mostly;
+static u32 ksu_stock_hidden_type_count __read_mostly;
+static bool ksu_stock_state_ready __read_mostly;
+
+static void selinux_ksu_sanitize_stock_types(struct policydb *policydb)
+{
+	static const char *const rom_hidden_types[] = {
+		"adbroot",
+		"adbroot_exec",
+		"adbroot_service",
+		"adbroot_data_file",
+	};
+	struct type_datum *typdatum;
+	u32 count = 0;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(rom_hidden_types); i++) {
+		typdatum = hashtab_unlink(policydb->p_types.table,
+					  rom_hidden_types[i]);
+		if (typdatum && count < KSU_STOCK_MAX_HIDDEN_TYPES)
+			ksu_stock_hidden_type_ids[count++] = typdatum->value;
+	}
+
+	WRITE_ONCE(ksu_stock_hidden_type_count, count);
+	if (count)
+		pr_info("SELinux: KSU sanitized %u ROM privileged type(s) from stock state\n",
+			count);
+}
+
+static void selinux_ksu_capture_stock_state(const struct selinux_state *src,
+					    void *data, size_t len)
+{
+	struct policydb *policydb;
+	struct sidtab *sidtab;
+	struct policy_file fp = { data, len };
+	int rc;
+
+	if (smp_load_acquire(&ksu_stock_state_ready))
+		return;
+
+	sidtab = kzalloc(sizeof(*sidtab), GFP_KERNEL);
+	if (!sidtab) {
+		pr_err("SELinux: KSU failed to alloc stock sidtab\n");
+		return;
+	}
+
+	memset(&ksu_stock_selinux_state, 0, sizeof(ksu_stock_selinux_state));
+	memset(&ksu_stock_selinux_ss, 0, sizeof(ksu_stock_selinux_ss));
+	rwlock_init(&ksu_stock_selinux_ss.policy_rwlock);
+	mutex_init(&ksu_stock_selinux_ss.status_lock);
+
+	ksu_stock_selinux_state.ss = &ksu_stock_selinux_ss;
+	ksu_stock_selinux_state.checkreqprot = src->checkreqprot;
+	enforcing_set(&ksu_stock_selinux_state, true);
+
+	policydb = &ksu_stock_selinux_ss.policydb;
+	rc = policydb_read(policydb, &fp);
+	if (rc) {
+		pr_err("SELinux: KSU failed to read stock policydb: %d\n", rc);
+		kfree(sidtab);
+		return;
+	}
+
+	policydb->len = len;
+	rc = selinux_set_mapping(policydb, secclass_map,
+				 &ksu_stock_selinux_ss.map);
+	if (rc) {
+		pr_err("SELinux: KSU failed to build stock mapping: %d\n", rc);
+		policydb_destroy(policydb);
+		kfree(sidtab);
+		return;
+	}
+
+	rc = policydb_load_isids(policydb, sidtab);
+	if (rc) {
+		pr_err("SELinux: KSU failed to load stock isids: %d\n", rc);
+		kfree(ksu_stock_selinux_ss.map.mapping);
+		ksu_stock_selinux_ss.map.mapping = NULL;
+		policydb_destroy(policydb);
+		kfree(sidtab);
+		return;
+	}
+
+	ksu_stock_selinux_ss.sidtab = sidtab;
+	security_load_policycaps(&ksu_stock_selinux_state);
+	ksu_stock_selinux_ss.latest_granting = 1;
+	ksu_stock_max_type_id = policydb->p_types.nprim;
+	selinux_ksu_sanitize_stock_types(policydb);
+	selinux_mark_initialized(&ksu_stock_selinux_state);
+	(void)selinux_kernel_status_page(&ksu_stock_selinux_state);
+	smp_store_release(&ksu_stock_state_ready, true);
+
+	pr_info("SELinux: KSU captured stock selinux_state (len=%zu, types=%u, allow_unknown=%u)\n",
+		len, ksu_stock_max_type_id, policydb->allow_unknown);
+}
+
+struct selinux_state *selinux_ksu_get_stock_state(void)
+{
+	if (likely(smp_load_acquire(&ksu_stock_state_ready)))
+		return &ksu_stock_selinux_state;
+	return NULL;
+}
+
+bool selinux_ksu_is_sid_nonstock(struct selinux_state *live_state, u32 sid)
+{
+	u32 max_type = READ_ONCE(ksu_stock_max_type_id);
+	u32 hidden_cnt = READ_ONCE(ksu_stock_hidden_type_count);
+	struct context *ctx;
+	bool nonstock = false;
+	unsigned long flags;
+	u32 i;
+
+	if (!max_type || !live_state || !live_state->ss ||
+	    !live_state->ss->sidtab)
+		return false;
+	if (!selinux_initialized(live_state))
+		return false;
+
+	read_lock_irqsave(&live_state->ss->policy_rwlock, flags);
+	ctx = sidtab_search(live_state->ss->sidtab, sid);
+	if (ctx) {
+		if (ctx->type > max_type) {
+			nonstock = true;
+		} else {
+			for (i = 0; i < hidden_cnt; i++) {
+				if (ctx->type == ksu_stock_hidden_type_ids[i]) {
+					nonstock = true;
+					break;
+				}
+			}
+		}
+	}
+	read_unlock_irqrestore(&live_state->ss->policy_rwlock, flags);
+	return nonstock;
+}
+#endif
+
 /**
  * security_load_policy - Load a security policy configuration.
  * @data: binary policy data
@@ -2196,6 +2338,9 @@ int security_load_policy(struct selinux_state *state, void *data, size_t len)
 		selinux_status_update_policyload(state, seqno);
 		selinux_netlbl_cache_invalidate();
 		selinux_xfrm_notify_policyload();
+#ifdef CONFIG_KSU
+		selinux_ksu_capture_stock_state(state, data, len);
+#endif
 		goto out;
 	}
 

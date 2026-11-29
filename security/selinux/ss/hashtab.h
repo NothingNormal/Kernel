@@ -63,6 +63,12 @@ int hashtab_insert(struct hashtab *h, void *k, void *d);
 void *hashtab_search(struct hashtab *h, const void *k);
 
 /*
+ * Unlinks the entry with the specified key from the hash table, freeing only
+ * the internal hashtab_node while returning the associated datum (or NULL).
+ */
+void *hashtab_unlink(struct hashtab *h, const void *k);
+
+/*
  * Destroys the specified hash table.
  */
 void hashtab_destroy(struct hashtab *h);

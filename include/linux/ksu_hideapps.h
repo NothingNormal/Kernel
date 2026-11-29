@@ -7,6 +7,7 @@
 
 struct inode;
 struct page;
+struct selinux_state;
 struct task_struct;
 
 /* Must stay in sync with KernelSU/uapi/extension.h */
@@ -25,9 +26,12 @@ bool ksu_hideapps_is_manager_uid(uid_t uid);
 bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task);
 void ksu_hideapps_refresh_vfs_marks(void);
 
+bool ksu_selinux_hide_is_enabled(void);
 bool ksu_selinux_hide_should_mask_current(void);
 bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len);
 struct page *ksu_selinux_hide_get_fake_status_page(void);
+struct selinux_state *ksu_selinux_hide_get_effective_state(struct selinux_state *real_state);
+bool ksu_selinux_hide_is_sid_nonstock(struct selinux_state *real_state, u32 sid);
 #else
 static inline bool ksu_hideapps_is_current_hidden(u32 flag)
 {
@@ -53,6 +57,11 @@ static inline void ksu_hideapps_refresh_vfs_marks(void)
 {
 }
 
+static inline bool ksu_selinux_hide_is_enabled(void)
+{
+	return false;
+}
+
 static inline bool ksu_selinux_hide_should_mask_current(void)
 {
 	return false;
@@ -66,6 +75,16 @@ static inline bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len)
 static inline struct page *ksu_selinux_hide_get_fake_status_page(void)
 {
 	return NULL;
+}
+
+static inline struct selinux_state *ksu_selinux_hide_get_effective_state(struct selinux_state *real_state)
+{
+	return real_state;
+}
+
+static inline bool ksu_selinux_hide_is_sid_nonstock(struct selinux_state *real_state, u32 sid)
+{
+	return false;
 }
 #endif
 
