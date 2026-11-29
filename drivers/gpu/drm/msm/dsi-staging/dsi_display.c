@@ -32,6 +32,7 @@
 #include "sde_dbg.h"
 #include "dsi_parser.h"
 #include "dsi_phy.h"
+#include "sde_hw_anti_flicker.h"
 
 #define to_dsi_display(x) container_of(x, struct dsi_display, host)
 #define INT_BASE_10 10
@@ -212,6 +213,9 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 
 	bl_scale_ad = panel->bl_config.bl_scale_ad;
 	bl_temp = (u32)bl_temp * bl_scale_ad / MAX_AD_BL_SCALE_LEVEL;
+
+	bl_temp = sde_anti_flicker_adjust_bl((u32)bl_temp,
+			panel->bl_config.bl_max_level);
 
 	pr_debug("bl_scale = %u, bl_scale_ad = %u, bl_lvl = %u\n",
 		bl_scale, bl_scale_ad, (u32)bl_temp);

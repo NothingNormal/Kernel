@@ -30,6 +30,9 @@
 #include "sde_hw_kcal_ctrl.h"
 #endif
 
+static struct drm_crtc *g_pcc_crtc;
+static struct drm_property *g_pcc_property;
+
 struct sde_cp_node {
 	u32 property_id;
 	u32 prop_flags;
@@ -371,6 +374,11 @@ static void sde_cp_crtc_prop_attach(struct sde_cp_prop_attach *prop_attach)
 
 	list_add(&prop_attach->prop_node->feature_list,
 		 &sde_crtc->feature_list);
+
+	if (prop_attach->feature == SDE_CP_CRTC_DSPP_PCC && !g_pcc_crtc) {
+		g_pcc_crtc = prop_attach->crtc;
+		g_pcc_property = prop_attach->prop;
+	}
 }
 
 void sde_cp_crtc_init(struct drm_crtc *crtc)
@@ -1030,8 +1038,6 @@ exit:
 }
 
 #ifdef CONFIG_DRM_MSM_KCAL_CTRL
-static struct drm_crtc *g_pcc_crtc;
-static struct drm_property *g_pcc_property;
 static uint64_t g_pcc_val;
 #endif
 
@@ -1137,13 +1143,36 @@ exit:
 	return ret;
 }
 
+void sde_cp_force_pcc_update(void)
+{
+	struct drm_crtc *crtc = g_pcc_crtc;
+	struct sde_crtc *sde_crtc;
+	struct sde_cp_node *prop_node = NULL;
+
+	if (!crtc || !g_pcc_property)
+		return;
+
+	sde_crtc = to_sde_crtc(crtc);
+	if (!sde_crtc)
+		return;
+
+	mutex_lock(&sde_crtc->crtc_cp_lock);
+	list_for_each_entry(prop_node, &sde_crtc->feature_list, feature_list) {
+		if (prop_node->feature == SDE_CP_CRTC_DSPP_PCC) {
+			list_del_init(&prop_node->dirty_list);
+			list_del_init(&prop_node->active_list);
+			sde_cp_update_list(prop_node, sde_crtc, true);
+			break;
+		}
+	}
+	mutex_unlock(&sde_crtc->crtc_cp_lock);
+}
+EXPORT_SYMBOL(sde_cp_force_pcc_update);
+
 #ifdef CONFIG_DRM_MSM_KCAL_CTRL
 void kcal_force_update(void)
 {
-	if (g_pcc_crtc) {
-		pr_debug("%s force kad kcal\n", __func__);
-		sde_cp_crtc_set_property(g_pcc_crtc, g_pcc_property, g_pcc_val);
-	}
+	sde_cp_force_pcc_update();
 }
 EXPORT_SYMBOL(kcal_force_update);
 #endif

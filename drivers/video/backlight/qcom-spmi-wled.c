@@ -29,6 +29,7 @@
 #include <linux/spinlock.h>
 #include <linux/qpnp/qpnp-revid.h>
 #include <linux/leds-qpnp-flash.h>
+#include <linux/qcom-spmi-wled.h>
 #include "../../leds/leds.h"
 
 /* General definitions */
@@ -248,6 +249,7 @@ struct wled {
 	bool auto_calib_done;
 	bool force_mod_disable;
 	bool cabc_disabled;
+	bool cabc_force_off;
 	int (*cabc_config)(struct wled *wled, bool enable);
 
 	struct led_classdev flash_cdev;
@@ -501,6 +503,43 @@ static int wled_set_brightness(struct wled *wled, u16 brightness)
 	return 0;
 }
 
+static DEFINE_MUTEX(g_wled_lock);
+static struct wled *g_wled_dev;
+static bool g_cabc_force_off;
+
+void qcom_wled_set_cabc_force_off(bool force_off)
+{
+	struct wled *wled;
+
+	mutex_lock(&g_wled_lock);
+	WRITE_ONCE(g_cabc_force_off, force_off);
+	wled = g_wled_dev;
+	mutex_unlock(&g_wled_lock);
+
+	if (!wled)
+		return;
+
+	mutex_lock(&wled->lock);
+	wled->cabc_force_off = force_off;
+	if (wled->prev_state && wled->cabc_config) {
+		if (force_off) {
+			wled->cabc_config(wled, false);
+		} else if (wled->brightness < 50) {
+			wled->cabc_config(wled, false);
+		} else if (wled->brightness > 150) {
+			wled->cabc_config(wled, true);
+		}
+	}
+	mutex_unlock(&wled->lock);
+}
+EXPORT_SYMBOL(qcom_wled_set_cabc_force_off);
+
+bool qcom_wled_is_cabc_forced_off(void)
+{
+	return READ_ONCE(g_cabc_force_off);
+}
+EXPORT_SYMBOL(qcom_wled_is_cabc_forced_off);
+
 static int wled_update_status(struct backlight_device *bl)
 {
 	struct wled *wled = bl_get_data(bl);
@@ -514,7 +553,9 @@ static int wled_update_status(struct backlight_device *bl)
 
 	mutex_lock(&wled->lock);
 	if (brightness) {
-		if (brightness < 50) {
+		if (wled->cabc_force_off) {
+			rc = wled->cabc_config ? wled->cabc_config(wled, false) : 0;
+		} else if (brightness < 50) {
 			rc = wled5_cabc_config(wled, false);
 		} else if(brightness > 150) {
 			rc = wled5_cabc_config(wled, true);
@@ -2406,7 +2447,12 @@ static int wled_probe(struct platform_device *pdev)
 		return rc;
 	}
 
+	wled->cabc_force_off = READ_ONCE(g_cabc_force_off);
 	platform_set_drvdata(pdev, wled);
+
+	mutex_lock(&g_wled_lock);
+	g_wled_dev = wled;
+	mutex_unlock(&g_wled_lock);
 
 	memset(&props, 0, sizeof(struct backlight_properties));
 	props.type = BACKLIGHT_RAW;

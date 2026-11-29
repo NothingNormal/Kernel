@@ -12,6 +12,7 @@
 #include <drm/msm_drm_pp.h>
 #include "sde_hw_color_proc_common_v4.h"
 #include "sde_hw_color_proc_v4.h"
+#include "sde_hw_anti_flicker.h"
 
 static int sde_write_3d_gamut(struct sde_hw_blk_reg_map *hw,
 		struct drm_msm_3d_gamut *payload, u32 base,
@@ -207,6 +208,8 @@ void sde_setup_dspp_igcv3(struct sde_hw_dspp *ctx, void *cfg)
 void sde_setup_dspp_pccv4(struct sde_hw_dspp *ctx, void *cfg)
 {
 	struct sde_hw_cp_cfg *hw_cfg = cfg;
+	struct drm_msm_pcc fallback_pcc;
+	struct drm_msm_pcc local_pcc;
 	struct drm_msm_pcc *pcc_cfg;
 	struct drm_msm_pcc_coeff *coeffs = NULL;
 	int i = 0;
@@ -218,18 +221,29 @@ void sde_setup_dspp_pccv4(struct sde_hw_dspp *ctx, void *cfg)
 	}
 
 	if (!hw_cfg->payload) {
-		DRM_DEBUG_DRIVER("disable pcc feature\n");
-		SDE_REG_WRITE(&ctx->hw, ctx->cap->sblk->pcc.base, 0);
-		return;
+		if (sde_anti_flicker_pcc_active()) {
+			memset(&fallback_pcc, 0, sizeof(fallback_pcc));
+			fallback_pcc.r.r = SDE_AF_PCC_UNITY;
+			fallback_pcc.g.g = SDE_AF_PCC_UNITY;
+			fallback_pcc.b.b = SDE_AF_PCC_UNITY;
+			local_pcc = fallback_pcc;
+			pcc_cfg = &local_pcc;
+		} else {
+			DRM_DEBUG_DRIVER("disable pcc feature\n");
+			SDE_REG_WRITE(&ctx->hw, ctx->cap->sblk->pcc.base, 0);
+			return;
+		}
+	} else {
+		if (hw_cfg->len != sizeof(struct drm_msm_pcc)) {
+			DRM_ERROR("invalid size of payload len %d exp %zd\n",
+					hw_cfg->len, sizeof(struct drm_msm_pcc));
+			return;
+		}
+		local_pcc = *(struct drm_msm_pcc *)hw_cfg->payload;
+		pcc_cfg = &local_pcc;
 	}
 
-	if (hw_cfg->len != sizeof(struct drm_msm_pcc)) {
-		DRM_ERROR("invalid size of payload len %d exp %zd\n",
-				hw_cfg->len, sizeof(struct drm_msm_pcc));
-		return;
-	}
-
-	pcc_cfg = hw_cfg->payload;
+	sde_anti_flicker_pcc_adjust_v4_struct(pcc_cfg);
 
 	for (i = 0; i < PCC_NUM_PLANES; i++) {
 		base = ctx->cap->sblk->pcc.base + (i * sizeof(u32));

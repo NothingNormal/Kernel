@@ -23,6 +23,7 @@
 #include "dsi_display.h"
 #include "sde_crtc.h"
 #include "sde_rm.h"
+#include "sde_hw_anti_flicker.h"
 
 #define BL_NODE_NAME_SIZE 32
 
@@ -104,6 +105,7 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 				c_conn->base.dev, &event, (u8 *)&brightness);
 		rc = c_conn->ops.set_backlight(&c_conn->base,
 				c_conn->display, bl_lvl);
+		sde_anti_flicker_sync_pcc();
 		c_conn->unset_bl_level = 0;
 	}
 
@@ -155,6 +157,7 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 		return -ENODEV;
 	}
 	display_count++;
+	sde_anti_flicker_register_connector(c_conn);
 
 	return 0;
 }
@@ -502,6 +505,7 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 		bl_config->bl_level);
 	rc = c_conn->ops.set_backlight(&c_conn->base,
 			dsi_display, bl_config->bl_level);
+	sde_anti_flicker_sync_pcc();
 	c_conn->unset_bl_level = 0;
 
 	return rc;
@@ -778,6 +782,8 @@ void sde_connector_destroy(struct drm_connector *connector)
 		drm_property_blob_put(c_conn->blob_mode_info);
 	if (c_conn->blob_ext_hdr)
 		drm_property_blob_put(c_conn->blob_ext_hdr);
+
+	sde_anti_flicker_unregister_connector(c_conn);
 
 	if (c_conn->bl_device)
 		backlight_device_unregister(c_conn->bl_device);
