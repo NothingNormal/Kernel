@@ -39,6 +39,7 @@ struct sde_hw_kcal {
 	struct sde_hw_kcal_hsic hsic;
 
 	u32 enabled:1;
+	u32 hsic_reset_mask;
 	u32 min_value;
 };
 
@@ -58,6 +59,12 @@ struct sde_hw_kcal *sde_hw_kcal_get(void);
 struct drm_msm_pa_hsic sde_hw_kcal_hsic_struct(void);
 
 /**
+ * sde_hw_kcal_hsic_neutral_struct() - get neutral hsic configuration structure
+ * for resetting PA HSIC hardware when KCAL is disabled.
+ */
+struct drm_msm_pa_hsic sde_hw_kcal_hsic_neutral_struct(void);
+
+/**
  * sde_hw_kcal_pcc_adjust() - change rgb colors according to kcal setup.
  * @data: data array of pcc coefficients.
  * @plane: index of pcc color plane.
@@ -75,6 +82,11 @@ static inline struct sde_hw_kcal sde_hw_kcal_get(void)
 }
 
 static inline struct drm_msm_pa_hsic sde_hw_kcal_hsic_struct(void)
+{
+	return (struct drm_msm_pa_hsic) { .flags = 0 };
+}
+
+static inline struct drm_msm_pa_hsic sde_hw_kcal_hsic_neutral_struct(void)
 {
 	return (struct drm_msm_pa_hsic) { .flags = 0 };
 }

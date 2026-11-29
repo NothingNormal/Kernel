@@ -22,6 +22,7 @@
 
 static struct sde_hw_kcal kcal_lut_data = {
 	.enabled		= SDE_HW_KCAL_ENABLED,
+	.hsic_reset_mask	= 0,
 	.min_value		= SDE_HW_KCAL_MIN_VALUE,
 
 	.pcc = (typeof(kcal_lut_data.pcc)) {
@@ -43,18 +44,35 @@ struct sde_hw_kcal *sde_hw_kcal_get(void)
 	return &kcal_lut_data;
 }
 
-struct drm_msm_pa_hsic sde_hw_kcal_hsic_struct(void)
+static struct drm_msm_pa_hsic sde_hw_kcal_build_hsic_struct(u32 hue, u32 sat,
+							    u32 val, u32 cont)
 {
 	return (struct drm_msm_pa_hsic) {
 		.flags = PA_HSIC_HUE_ENABLE |
 			 PA_HSIC_SAT_ENABLE |
 			 PA_HSIC_VAL_ENABLE |
 			 PA_HSIC_CONT_ENABLE,
-		.hue		= kcal_lut_data.hsic.hue,
-		.saturation	= kcal_lut_data.hsic.saturation,
-		.value		= kcal_lut_data.hsic.value,
-		.contrast	= kcal_lut_data.hsic.contrast,
+		.hue		= hue,
+		.saturation	= sat,
+		.value		= val,
+		.contrast	= cont,
 	};
+}
+
+struct drm_msm_pa_hsic sde_hw_kcal_hsic_struct(void)
+{
+	return sde_hw_kcal_build_hsic_struct(kcal_lut_data.hsic.hue,
+					     kcal_lut_data.hsic.saturation,
+					     kcal_lut_data.hsic.value,
+					     kcal_lut_data.hsic.contrast);
+}
+
+struct drm_msm_pa_hsic sde_hw_kcal_hsic_neutral_struct(void)
+{
+	return sde_hw_kcal_build_hsic_struct(SDE_HW_KCAL_INIT_HUE,
+					     SDE_HW_KCAL_INIT_ADJ,
+					     SDE_HW_KCAL_INIT_ADJ,
+					     SDE_HW_KCAL_INIT_ADJ);
 }
 
 void sde_hw_kcal_pcc_adjust(u32 *data, int plane)
@@ -132,8 +150,42 @@ static ssize_t store_kcal(struct device *dev,
 	return count;
 }
 
+static ssize_t show_kcal_enable(struct device *dev,
+				struct device_attribute *attr,
+				char *buf)
+{
+	return scnprintf(buf, 6, "%u\n", kcal_lut_data.enabled);
+}
+
+static ssize_t store_kcal_enable(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	u32 val;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &val);
+	if (ret || val > 1)
+		return -EINVAL;
+
+	/*
+	 * Defer PA HSIC reset to the next DSPP commit because kcal_force_update()
+	 * only marks PCC dirty and userspace may write 0 before the next VSYNC.
+	 */
+	if (kcal_lut_data.enabled && !val)
+		kcal_lut_data.hsic_reset_mask = ~0U;
+	else if (val)
+		kcal_lut_data.hsic_reset_mask = 0;
+
+	kcal_lut_data.enabled = val;
+
+	kcal_force_update();
+
+	return count;
+}
+
 create_one_rw_node(kcal);
-define_one_kcal_node(kcal_enable, enabled, 0, 1);
+create_one_rw_node(kcal_enable);
 define_one_kcal_node(kcal_min, min_value, 1, 256);
 define_one_kcal_node(kcal_hue, hsic.hue, 0, 1536);
 define_one_kcal_node(kcal_sat, hsic.saturation, 128, 383);
