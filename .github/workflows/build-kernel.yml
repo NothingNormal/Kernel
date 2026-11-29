@@ -280,19 +280,22 @@ jobs:
           done
 
           # The manager's SuperUser/Module tabs depend on the UAPI version it
-          # speaks; OriginSU shipping this pin advertises 6.
-          if grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 6;" \
+          # speaks; KazeSU v1.0.1+ advertises 7.
+          if grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 7;" \
                KernelSU/uapi/supercall.h || \
-             grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 6;" \
+             grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 7;" \
                KernelSU/kernel/include/uapi/supercall.h; then
-            echo "  ok   OriginSU advertises uapi 6"
+            echo "  ok   KazeSU advertises uapi 7"
           else
-            echo "::error::OriginSU no longer advertises KERNEL_SU_UAPI_VERSION 6"
+            echo "::error::KazeSU no longer advertises KERNEL_SU_UAPI_VERSION 7"
             fail=1
           fi
 
+          # Native Linux 4.14 ARM64 KPM runtime must be enabled.
           if grep -qx "CONFIG_KPM=y" out/.config; then
-            echo "::error::KPM stubs must stay disabled"
+            echo "  ok   CONFIG_KPM=y"
+          else
+            echo "::error::CONFIG_KPM is not enabled in out/.config"
             fail=1
           fi
 
@@ -381,7 +384,8 @@ jobs:
           if [ -f "$img" ]; then
             echo "  grepping $img ($(stat -c%s "$img") bytes)"
             for str in susfs_init susfs_open_redirect susfs_add_sus_path \
-                       susfs_spoof_uname ksu_handle_execveat; do
+                       susfs_spoof_uname ksu_handle_execveat \
+                       kpm_runtime_dispatch selinux_ksu_sanitize_stock_types; do
               if grep -qa -- "$str" "$img"; then
                 echo "  ok   image contains '$str'"
               else

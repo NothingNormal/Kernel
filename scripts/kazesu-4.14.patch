@@ -1,5 +1,5 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index e6905793..f72ea5f4 100644
+index e6905793..a6e88b5a 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
 @@ -90,6 +90,7 @@ kernelsu-objs += extension/cpu_spoof.o
@@ -10,7 +10,41 @@ index e6905793..f72ea5f4 100644
  
  kernelsu-objs += runtime/boot_event.o
  kernelsu-objs += runtime/ksud_integration.o
-@@ -275,11 +276,17 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
+@@ -139,6 +140,16 @@ kernelsu-objs += extension/kpm/kpm.o
+ kernelsu-objs += extension/kpm/compact.o
+ kernelsu-objs += extension/kpm/super_access.o
+ 
++# Native in-kernel KPM runtime for ARM64 pre-4.19 kernels (no kpimg/kptools).
++ifeq ($(CONFIG_ARM64),y)
++ifeq ($(shell test \( $(VERSION) -lt 4 -o \( $(VERSION) -eq 4 -a $(PATCHLEVEL) -lt 19 \) \) && echo y),y)
++kernelsu-objs += extension/kpm/kpm_loader.o
++kernelsu-objs += extension/kpm/kpm_hook.o
++kernelsu-objs += extension/kpm/kpm_transit.o
++kernelsu-objs += extension/kpm/kp_compat.o
++endif
++endif
++
+ # Vendor backports may change these fields independently of LINUX_VERSION_CODE.
+ # Inspect the actual target source header, not the host kernel or KMI label.
+ ksu_netlink_cfg := $(shell sed -n '/struct netlink_kernel_cfg {/,/^};/p' $(srctree)/include/linux/netlink.h)
+@@ -148,6 +159,9 @@ endif
+ ifneq ($(findstring compare,$(ksu_netlink_cfg)),)
+ ccflags-y += -DKSU_NETLINK_CFG_HAS_COMPARE=1
+ endif
++ifeq ($(shell grep -q "struct pid[[:space:]]*\*thread_pid;" $(srctree)/include/linux/sched.h; echo $$?),0)
++ccflags-y += -DKSU_TASK_STRUCT_HAS_THREAD_PID=1
++endif
+ endif
+ # kpm.c provides the extension glue (ksu_extension_kpm_*), referenced
+ # unconditionally by extension/extension.c, so build it even when
+@@ -269,17 +283,23 @@ git_branch       = $(if $(strip $(KSU_BUILD_REF)),$(KSU_BUILD_REF),$(shell cd $(
+ # VERSION_BASE (30000). The manager derives its versionCode from
+ # `rev-list --count HEAD`, so fall back to that: kernel and manager must report
+ # the same build number or the manager flags a version mismatch.
+-git_commit_count = $(shell cd $(KSU_SRC) && { $(GIT_BIN) rev-list --count $(REPO_BRANCH) 2>/dev/null || $(GIT_BIN) rev-list --count origin/$(REPO_BRANCH) 2>/dev/null || $(GIT_BIN) rev-list --count HEAD 2>/dev/null; })
++git_commit_count = $(shell cd $(KSU_SRC) && { $(GIT_BIN) rev-list --count HEAD 2>/dev/null || $(GIT_BIN) rev-list --count $(REPO_BRANCH) 2>/dev/null || $(GIT_BIN) rev-list --count origin/$(REPO_BRANCH) 2>/dev/null; })
+ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')
+ 
  $(shell cd $(KSU_SRC) 2>/dev/null && [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow 2>/dev/null)
  
  RELEASE_API_BASE := https://git.zako.shirkneko.top:20004/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)
@@ -100,6 +134,75 @@ index d18860f1..8ab1ba36 100644
 +endmenu
 +
  endmenu
+diff --git a/kernel/compat/kernel_compat.h b/kernel/compat/kernel_compat.h
+index a09d5824..010f66d4 100644
+--- a/kernel/compat/kernel_compat.h
++++ b/kernel/compat/kernel_compat.h
+@@ -177,13 +177,21 @@ static inline long ksu_copy_from_user_nofault(void *to, const void __user *from,
+     mm_segment_t old_fs = get_fs();
+     long ret;
+ 
+-    set_fs(KERNEL_DS);
++    set_fs(USER_DS);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
++    if (!access_ok(from, n)) {
++#else
++    if (!access_ok(VERIFY_READ, from, n)) {
++#endif
++        set_fs(old_fs);
++        return -EFAULT;
++    }
+     pagefault_disable();
+     ret = __copy_from_user_inatomic(to, from, n);
+     pagefault_enable();
+     set_fs(old_fs);
+ 
+-    return ret;
++    return ret ? -EFAULT : 0;
+ }
+ 
+ static inline long ksu_copy_to_user_nofault(void __user *to, const void *from, unsigned long n)
+@@ -191,13 +199,21 @@ static inline long ksu_copy_to_user_nofault(void __user *to, const void *from, u
+     mm_segment_t old_fs = get_fs();
+     long ret;
+ 
+-    set_fs(KERNEL_DS);
++    set_fs(USER_DS);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
++    if (!access_ok(to, n)) {
++#else
++    if (!access_ok(VERIFY_WRITE, to, n)) {
++#endif
++        set_fs(old_fs);
++        return -EFAULT;
++    }
+     pagefault_disable();
+     ret = __copy_to_user_inatomic(to, from, n);
+     pagefault_enable();
+     set_fs(old_fs);
+ 
+-    return ret;
++    return ret ? -EFAULT : 0;
+ }
+ #endif
+ 
+@@ -215,6 +231,16 @@ static inline long ksu_copy_from_user_retry(void *to, const void __user *from, u
+     return copy_from_user(to, from, count);
+ }
+ 
++static inline long ksu_copy_to_user_retry(void __user *to, const void *from, unsigned long count)
++{
++    long ret = ksu_copy_to_user_nofault(to, from, count);
++
++    if (likely(!ret))
++        return ret;
++
++    return copy_to_user(to, from, count);
++}
++
+ extern ssize_t ksu_kernel_read_compat(struct file *p, void *buf, size_t count, loff_t *pos);
+ extern ssize_t ksu_kernel_write_compat(struct file *p, const void *buf, size_t count, loff_t *pos);
+ 
 diff --git a/kernel/core/init.c b/kernel/core/init.c
 index 724fe575..356b4895 100644
 --- a/kernel/core/init.c
@@ -263,10 +366,10 @@ index fa13bed0..1d65758d 100644
      mutex_unlock(&extension_mutex);
 diff --git a/kernel/extension/hideapps.c b/kernel/extension/hideapps.c
 new file mode 100644
-index 00000000..9604aef9
+index 00000000..6dfae3c3
 --- /dev/null
 +++ b/kernel/extension/hideapps.c
-@@ -0,0 +1,1200 @@
+@@ -0,0 +1,1211 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Hideapps SU extension.
@@ -488,6 +591,17 @@ index 00000000..9604aef9
 +    rcu_read_unlock();
 +
 +    return hidden;
++}
++
++bool ksu_hideapps_is_uid_hidden_with_flag(uid_t uid, u32 flag)
++{
++    if (!static_branch_unlikely(&ksu_hideapps_active_key))
++        return false;
++
++    if (flag && !(READ_ONCE(ksu_hideapps_flags) & flag))
++        return false;
++
++    return ksu_hideapps_is_uid_hidden(uid);
 +}
 +
 +bool ksu_hideapps_is_current_hidden(u32 flag)
@@ -1469,10 +1583,10 @@ index 00000000..9604aef9
 +}
 diff --git a/kernel/extension/hideapps.h b/kernel/extension/hideapps.h
 new file mode 100644
-index 00000000..4e001aec
+index 00000000..46722f38
 --- /dev/null
 +++ b/kernel/extension/hideapps.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,33 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __KSU_H_EXTENSION_HIDEAPPS
 +#define __KSU_H_EXTENSION_HIDEAPPS
@@ -1488,6 +1602,7 @@ index 00000000..4e001aec
 +
 +/* Fast, lockless RCU hot-path queries (safe in atomic / tasklist_lock contexts). */
 +bool ksu_hideapps_is_uid_hidden(uid_t uid);
++bool ksu_hideapps_is_uid_hidden_with_flag(uid_t uid, u32 flag);
 +bool ksu_hideapps_is_current_hidden(u32 flag);
 +bool ksu_hideapps_is_manager_uid(uid_t uid);
 +bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task);
@@ -1505,6 +1620,3971 @@ index 00000000..4e001aec
 +int ksu_extension_hideapps_wipe(u32 id);
 +
 +#endif /* __KSU_H_EXTENSION_HIDEAPPS */
+diff --git a/kernel/extension/kpm/compact.c b/kernel/extension/kpm/compact.c
+index 8b7a7d10..256f4ee3 100644
+--- a/kernel/extension/kpm/compact.c
++++ b/kernel/extension/kpm/compact.c
+@@ -29,6 +29,9 @@
+ #include "compact.h"
+ #include "policy/allowlist.h"
+ #include "manager/manager_identity.h"
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++#include "kpm_internal.h"
++#endif
+ 
+ static int sukisu_is_su_allow_uid(uid_t uid)
+ {
+@@ -85,6 +88,15 @@ unsigned long sukisu_compact_find_symbol(const char *name)
+     int i;
+     unsigned long addr;
+ 
++    if (!name || !name[0])
++        return 0;
++
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++    addr = kp_compat_lookup_symbol(name);
++    if (addr)
++        return addr;
++#endif
++
+     for (i = 0;
+          i < (sizeof(address_symbol) / sizeof(struct CompactAddressSymbol));
+          i++) {
+@@ -98,6 +110,12 @@ unsigned long sukisu_compact_find_symbol(const char *name)
+     if (addr)
+         return addr;
+ 
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++    addr = kp_compat_lookup_by_suffix(name);
++    if (addr)
++        return addr;
++#endif
++
+     return 0;
+ }
+ EXPORT_SYMBOL(sukisu_compact_find_symbol);
+diff --git a/kernel/extension/kpm/kp_compat.c b/kernel/extension/kpm/kp_compat.c
+new file mode 100644
+index 00000000..47a71213
+--- /dev/null
++++ b/kernel/extension/kpm/kp_compat.c
+@@ -0,0 +1,977 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * KernelPatch v0.14.0 Symbol & Runtime Compatibility Layer for Linux 4.14.
++ *
++ * Exports the full KernelPatch symbol table (DATA pointers and FUNC entries
++ * matching kpimg v0.14.0 binary ABI), compile-time Linux 4.14 struct offsets,
++ * kf_* function pointer table, kstorage key-value store, and ThinLTO-aware
++ * kallsyms lookup.
++ */
++
++#include <linux/kernel.h>
++#include <linux/version.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/kallsyms.h>
++#include <linux/sched.h>
++#include <linux/sched/task_stack.h>
++#include <linux/cred.h>
++#include <linux/mm.h>
++#include <linux/mm_types.h>
++#include <linux/fs.h>
++#include <linux/file.h>
++#include <linux/random.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/rcupdate.h>
++#include <linux/errno.h>
++#include <linux/stddef.h>
++#include <asm/ptrace.h>
++#include <asm/pgtable.h>
++
++#include "compat/kernel_compat.h"
++#include "hook/patch_memory.h"
++#include "infra/symbol_resolver.h"
++#include "manager/manager_identity.h"
++#include "policy/allowlist.h"
++#include "compact.h"
++#include "super_access.h"
++#include "kpm_internal.h"
++
++/* --------------------------------------------------------------------------
++ * Exact KernelPatch v0.14.0 kp_symbol_t (48 bytes)
++ * -------------------------------------------------------------------------- */
++
++struct kp_symbol_entry {
++	char name[32];
++	uintptr_t addr;
++	u64 hash;
++};
++
++/* --------------------------------------------------------------------------
++ * Compile-time Linux 4.14 Struct Offsets (matching kpimg v0.14.0 layout)
++ * -------------------------------------------------------------------------- */
++
++struct kp_cred_offset {
++	s16 usage_offset;
++	s16 subscribers_offset;
++	s16 magic_offset;
++	s16 uid_offset;
++	s16 gid_offset;
++	s16 suid_offset;
++	s16 sgid_offset;
++	s16 euid_offset;
++	s16 egid_offset;
++	s16 fsuid_offset;
++	s16 fsgid_offset;
++	s16 securebits_offset;
++	s16 cap_inheritable_offset;
++	s16 cap_permitted_offset;
++	s16 cap_effective_offset;
++	s16 cap_bset_offset;
++	s16 cap_ambient_offset;
++	s16 security_offset;
++};
++
++struct kp_task_struct_offset {
++	s16 pid_offset;
++	s16 tgid_offset;
++	s16 thread_pid_offset;
++	s16 ptracer_cred_offset;
++	s16 real_cred_offset;
++	s16 cred_offset;
++	s16 fs_offset;
++	s16 files_offset;
++	s16 loginuid_offset;
++	s16 sessionid_offset;
++	s16 comm_offset;
++	s16 seccomp_offset;
++	s16 security_offset;
++	s16 stack_offset;
++	s16 tasks_offset;
++	s16 mm_offset;
++	s16 active_mm_offset;
++};
++
++struct kp_mm_struct_offset {
++	s16 mmap_base_offset;
++	s16 task_size_offset;
++	s16 pgd_offset;
++	s16 map_count_offset;
++	s16 total_vm_offset;
++	s16 locked_vm_offset;
++	s16 pinned_vm_offset;
++	s16 data_vm_offset;
++	s16 exec_vm_offset;
++	s16 stack_vm_offset;
++	s16 start_code_offset;
++	s16 end_code_offset;
++	s16 start_data_offset;
++	s16 end_data_offset;
++	s16 start_brk_offset;
++	s16 brk_offset;
++	s16 start_stack_offset;
++	s16 arg_start_offset;
++	s16 arg_end_offset;
++	s16 env_start_offset;
++	s16 env_end_offset;
++};
++
++/* Core KP global DATA variables */
++static u32 kp_kver = (u32)LINUX_VERSION_CODE; /* 0x040eff on 4.14.357 */
++static u32 kp_kpver = KPM_KP_VERSION_CODE;    /* 0x000e00 (0.14.0) */
++static u32 kp_endian;                         /* 0 = little-endian */
++static int kp_has_syscall_wrapper;            /* 0 on Linux 4.14 */
++static int kp_has_config_compat = IS_ENABLED(CONFIG_COMPAT) ? 1 : 0;
++static int kp_thread_info_in_task = IS_ENABLED(CONFIG_THREAD_INFO_IN_TASK) ? 1 : 0;
++static int kp_thread_size = THREAD_SIZE;
++static int kp_sp_el0_is_current = 1;
++static int kp_sp_el0_is_thread_info;
++static int kp_stack_in_task_offset = offsetof(struct task_struct, stack);
++static int kp_stack_end_offset = 0;
++static int kp_task_in_thread_info_offset = 0;
++static int kp_kconfig_available;
++static void *kp_notify_modules_event;
++
++/* Function pointer DATA variables (matching KP ABI where callers deref pointer) */
++static void *kp_printk_ptr = (void *)printk;
++static void *kp_kallsyms_lookup_name_ptr;
++static void *kp_kallsyms_on_each_symbol_ptr;
++static void *kp_kallsyms_on_each_match_symbol_ptr;
++static void *kp_sys_call_table_ptr;
++static void *kp_compat_sys_call_table_ptr;
++static void *kp_syscall_name_table_ptr;
++static void *kp_compat_syscall_name_table_ptr;
++static void *kp_syscalln_name_addr_ptr;
++
++static struct kp_cred_offset kp_cred_off = {
++	.usage_offset           = offsetof(struct cred, usage),
++#ifdef CONFIG_DEBUG_CREDENTIALS
++	.subscribers_offset     = offsetof(struct cred, subscribers),
++	.magic_offset           = offsetof(struct cred, magic),
++#else
++	.subscribers_offset     = -1,
++	.magic_offset           = -1,
++#endif
++	.uid_offset             = offsetof(struct cred, uid),
++	.gid_offset             = offsetof(struct cred, gid),
++	.suid_offset            = offsetof(struct cred, suid),
++	.sgid_offset            = offsetof(struct cred, sgid),
++	.euid_offset            = offsetof(struct cred, euid),
++	.egid_offset            = offsetof(struct cred, egid),
++	.fsuid_offset           = offsetof(struct cred, fsuid),
++	.fsgid_offset           = offsetof(struct cred, fsgid),
++	.securebits_offset      = offsetof(struct cred, securebits),
++	.cap_inheritable_offset = offsetof(struct cred, cap_inheritable),
++	.cap_permitted_offset   = offsetof(struct cred, cap_permitted),
++	.cap_effective_offset   = offsetof(struct cred, cap_effective),
++	.cap_bset_offset        = offsetof(struct cred, cap_bset),
++	.cap_ambient_offset     = offsetof(struct cred, cap_ambient),
++#ifdef CONFIG_SECURITY
++	.security_offset        = offsetof(struct cred, security),
++#else
++	.security_offset        = -1,
++#endif
++};
++
++static struct kp_task_struct_offset kp_task_off = {
++	.pid_offset          = offsetof(struct task_struct, pid),
++	.tgid_offset         = offsetof(struct task_struct, tgid),
++#ifdef KSU_TASK_STRUCT_HAS_THREAD_PID
++	.thread_pid_offset   = offsetof(struct task_struct, thread_pid),
++#else
++	.thread_pid_offset   = offsetof(struct task_struct, pids[PIDTYPE_PID].pid),
++#endif
++	.ptracer_cred_offset = offsetof(struct task_struct, ptracer_cred),
++	.real_cred_offset    = offsetof(struct task_struct, real_cred),
++	.cred_offset         = offsetof(struct task_struct, cred),
++	.fs_offset           = offsetof(struct task_struct, fs),
++	.files_offset        = offsetof(struct task_struct, files),
++#ifdef CONFIG_AUDITSYSCALL
++	.loginuid_offset     = offsetof(struct task_struct, loginuid),
++	.sessionid_offset    = offsetof(struct task_struct, sessionid),
++#else
++	.loginuid_offset     = -1,
++	.sessionid_offset    = -1,
++#endif
++	.comm_offset         = offsetof(struct task_struct, comm),
++#ifdef CONFIG_SECCOMP
++	.seccomp_offset      = offsetof(struct task_struct, seccomp),
++#else
++	.seccomp_offset      = -1,
++#endif
++#ifdef CONFIG_SECURITY
++	.security_offset     = offsetof(struct task_struct, security),
++#else
++	.security_offset     = -1,
++#endif
++	.stack_offset        = offsetof(struct task_struct, stack),
++	.tasks_offset        = offsetof(struct task_struct, tasks),
++	.mm_offset           = offsetof(struct task_struct, mm),
++	.active_mm_offset    = offsetof(struct task_struct, active_mm),
++};
++
++static struct kp_mm_struct_offset kp_mm_off = {
++	.mmap_base_offset   = offsetof(struct mm_struct, mmap_base),
++	.task_size_offset   = offsetof(struct mm_struct, task_size),
++	.pgd_offset         = offsetof(struct mm_struct, pgd),
++	.map_count_offset   = offsetof(struct mm_struct, map_count),
++	.total_vm_offset    = offsetof(struct mm_struct, total_vm),
++	.locked_vm_offset   = offsetof(struct mm_struct, locked_vm),
++	.pinned_vm_offset   = offsetof(struct mm_struct, pinned_vm),
++	.data_vm_offset     = offsetof(struct mm_struct, data_vm),
++	.exec_vm_offset     = offsetof(struct mm_struct, exec_vm),
++	.stack_vm_offset    = offsetof(struct mm_struct, stack_vm),
++	.start_code_offset  = offsetof(struct mm_struct, start_code),
++	.end_code_offset    = offsetof(struct mm_struct, end_code),
++	.start_data_offset  = offsetof(struct mm_struct, start_data),
++	.end_data_offset    = offsetof(struct mm_struct, end_data),
++	.start_brk_offset   = offsetof(struct mm_struct, start_brk),
++	.brk_offset         = offsetof(struct mm_struct, brk),
++	.start_stack_offset = offsetof(struct mm_struct, start_stack),
++	.arg_start_offset   = offsetof(struct mm_struct, arg_start),
++	.arg_end_offset     = offsetof(struct mm_struct, arg_end),
++	.env_start_offset   = offsetof(struct mm_struct, env_start),
++	.env_end_offset     = offsetof(struct mm_struct, env_end),
++};
++
++/* --------------------------------------------------------------------------
++ * kf_* Function Pointer Table (resolved at init via kallsyms)
++ * -------------------------------------------------------------------------- */
++
++static char *kpm_fallback_strnchrnul(const char *s, size_t count, int c)
++{
++	while (count-- && *s && *s != (char)c)
++		s++;
++	return (char *)s;
++}
++
++struct kp_kf_slot {
++	const char *kp_name;
++	const char *kern_name;
++	void *fn_ptr;
++};
++
++static struct kp_kf_slot kp_kf_table[] = {
++	{ "kf_fput",                 "fput",                 NULL },
++	{ "kf_d_path",               "d_path",               NULL },
++	{ "kf_fget",                 "fget",                 NULL },
++	{ "kf_vsscanf",              "vsscanf",              NULL },
++	{ "kf_sscanf",               "sscanf",               NULL },
++	{ "kf_kvasprintf",           "kvasprintf",           NULL },
++	{ "kf_kasprintf",            "kasprintf",            NULL },
++	{ "kf_vscnprintf",           "vscnprintf",           NULL },
++	{ "kf_scnprintf",            "scnprintf",            NULL },
++	{ "kf_vsnprintf",            "vsnprintf",            NULL },
++	{ "kf_snprintf",             "snprintf",             NULL },
++	{ "kf_vsprintf",             "vsprintf",             NULL },
++	{ "kf_sprintf",              "sprintf",              NULL },
++	{ "kf_argv_split",           "argv_split",           NULL },
++	{ "kf_argv_free",            "argv_free",            NULL },
++	{ "kf_kstrtoll",             "kstrtoll",             NULL },
++	{ "kf_kstrtoull",            "kstrtoull",            NULL },
++	{ "kf_fortify_panic",        "fortify_panic",        NULL },
++	{ "kf_strreplace",           "strreplace",           NULL },
++	{ "kf_memchr_inv",           "memchr_inv",           NULL },
++	{ "kf_memchr",               "memchr",               NULL },
++	{ "kf_strnstr",              "strnstr",              NULL },
++	{ "kf_strstr",               "strstr",               NULL },
++	{ "kf_memscan",              "memscan",              NULL },
++	{ "kf_bcmp",                 "bcmp",                 NULL },
++	{ "kf_memcmp",               "memcmp",               NULL },
++	{ "kf_memmove",              "memmove",              NULL },
++	{ "kf_memcpy",               "memcpy",               NULL },
++	{ "kf_memset64",             "memset64",             NULL },
++	{ "kf_memset32",             "memset32",             NULL },
++	{ "kf_memset16",             "memset16",             NULL },
++	{ "kf_memset",               "memset",               NULL },
++	{ "kf___sysfs_match_string", "__sysfs_match_string", NULL },
++	{ "kf_match_string",         "match_string",         NULL },
++	{ "kf_sysfs_streq",          "sysfs_streq",          NULL },
++	{ "kf_strsep",               "strsep",               NULL },
++	{ "kf_strpbrk",              "strpbrk",              NULL },
++	{ "kf_strcspn",              "strcspn",              NULL },
++	{ "kf_strspn",               "strspn",               NULL },
++	{ "kf_strnlen",              "strnlen",              NULL },
++	{ "kf_strlen",               "strlen",               NULL },
++	{ "kf_strim",                "strim",                NULL },
++	{ "kf_skip_spaces",          "skip_spaces",          NULL },
++	{ "kf_strnchr",              "strnchr",              NULL },
++	{ "kf_strrchr",              "strrchr",              NULL },
++	{ "kf_strnchrnul",           "strnchrnul",           kpm_fallback_strnchrnul },
++	{ "kf_strchrnul",            "strchrnul",            NULL },
++	{ "kf_strchr",               "strchr",               NULL },
++	{ "kf_strncmp",              "strncmp",              NULL },
++	{ "kf_strcmp",               "strcmp",               NULL },
++	{ "kf_strlcat",              "strlcat",              NULL },
++	{ "kf_strncat",              "strncat",              NULL },
++	{ "kf_strcat",               "strcat",               NULL },
++	{ "kf_stpcpy",               "stpcpy",               NULL },
++	{ "kf_strscpy_pad",          "strscpy_pad",          NULL },
++	{ "kf_strscpy",              "strscpy",              NULL },
++	{ "kf_strlcpy",              "strlcpy",              NULL },
++	{ "kf_strncpy",              "strncpy",              NULL },
++	{ "kf_strcpy",               "strcpy",               NULL },
++	{ "kf_strcasecmp",           "strcasecmp",           NULL },
++	{ "kf_strncasecmp",          "strncasecmp",          NULL },
++};
++
++/* --------------------------------------------------------------------------
++ * ThinLTO-aware kallsyms lookup & page-table helpers
++ * -------------------------------------------------------------------------- */
++
++struct kpm_suffix_ctx {
++	const char *target;
++	size_t target_len;
++	unsigned long addr;
++};
++
++static int kpm_suffix_match_cb(void *data, const char *name,
++			       struct module *mod, unsigned long addr)
++{
++	struct kpm_suffix_ctx *ctx = data;
++	const char *dot;
++	size_t base_len;
++
++	if (mod || !name || !addr)
++		return 0;
++
++	if (strcmp(name, ctx->target) == 0) {
++		ctx->addr = addr;
++		return 1;
++	}
++
++	/* Match ThinLTO ".llvm.<hash>" or ".cfi_jt" / "$" suffixed symbols */
++	dot = strchr(name, '.');
++	if (!dot)
++		dot = strchr(name, '$');
++	if (dot) {
++		base_len = (size_t)(dot - name);
++		if (base_len == ctx->target_len &&
++		    strncmp(name, ctx->target, base_len) == 0) {
++			ctx->addr = addr;
++			return 1;
++		}
++	}
++
++	return 0;
++}
++
++unsigned long kp_compat_lookup_by_suffix(const char *name)
++{
++	unsigned long addr;
++	struct kpm_suffix_ctx ctx;
++	int (*on_each)(int (*)(void *, const char *, struct module *, unsigned long),
++		       void *);
++
++	if (!name || !name[0])
++		return 0;
++
++	addr = find_kernel_symbol_exact(name);
++	if (addr)
++		return addr;
++
++	on_each = kp_kallsyms_on_each_symbol_ptr;
++	if (!on_each)
++		on_each = (void *)find_kernel_symbol_exact("kallsyms_on_each_symbol");
++	if (!on_each)
++		return 0;
++
++	ctx.target = name;
++	ctx.target_len = strlen(name);
++	ctx.addr = 0;
++	on_each(kpm_suffix_match_cb, &ctx);
++	return ctx.addr;
++}
++
++static unsigned long kp_kallsyms_lookup_wrapper(const char *name)
++{
++	unsigned long addr = kp_compat_lookup_symbol(name);
++
++	if (addr)
++		return addr;
++	return kp_compat_lookup_by_suffix(name);
++}
++
++static u64 kp_pgtable_phys(u64 va)
++{
++	int err = 0;
++	unsigned long pa = phys_from_virt((unsigned long)va, &err);
++
++	return err ? 0 : (u64)pa;
++}
++
++static u64 *kp_pgtable_entry(u64 pgd_unused, u64 va)
++{
++	pgd_t *pgd;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *pte;
++
++	(void)pgd_unused;
++	pgd = pgd_offset_k(va);
++	if (pgd_none(*pgd) || pgd_bad(*pgd))
++		return NULL;
++	pud = pud_offset(pgd, va);
++	if (pud_none(*pud))
++		return NULL;
++	if (pud_sect(*pud))
++		return (u64 *)pud;
++	if (pud_bad(*pud))
++		return NULL;
++	pmd = pmd_offset(pud, va);
++	if (pmd_none(*pmd))
++		return NULL;
++	if (pmd_sect(*pmd))
++		return (u64 *)pmd;
++	if (pmd_bad(*pmd))
++		return NULL;
++	pte = pte_offset_kernel(pmd, va);
++	if (!pte || !pte_present(*pte))
++		return NULL;
++	return (u64 *)pte;
++}
++
++/* --------------------------------------------------------------------------
++ * Core KP helper functions (uaccess, task, cred, allocator, BTF/kconfig stubs)
++ * -------------------------------------------------------------------------- */
++
++static int kp_compat_copy_to_user(void __user *to, const void *from, int n)
++{
++	unsigned long rem;
++
++	if (!to || !from || n <= 0)
++		return 0;
++	rem = copy_to_user(to, from, (unsigned long)n);
++	if (rem)
++		return -EFAULT;
++	return n;
++}
++
++static long kp_compat_strncpy_from_user(char *dest, const char __user *src,
++					long count)
++{
++	if (!dest || !src || count <= 0)
++		return -EINVAL;
++	return strncpy_from_user(dest, src, count);
++}
++
++static void __user *kp_copy_to_user_stack(const void *data, int len)
++{
++	if (!data || len <= 0)
++		return NULL;
++	return userspace_stack_buffer(data, (size_t)len);
++}
++
++static struct pt_regs *kp_task_pt_reg(struct task_struct *task)
++{
++	return task ? task_pt_regs(task) : task_pt_regs(current);
++}
++
++static uid_t kp_current_uid(void)
++{
++	return from_kuid_munged(current_user_ns(), current_uid());
++}
++
++static u64 kp_get_random_u64(void)
++{
++	return get_random_u64();
++}
++
++static int kp_task_ext_size(void)
++{
++	return 0;
++}
++
++static void *kp_malloc_fn(size_t size)
++{
++	return kmalloc(size, GFP_KERNEL);
++}
++
++static void *kp_zalloc_fn(size_t size)
++{
++	return kzalloc(size, GFP_KERNEL);
++}
++
++static void kp_free_fn(const void *ptr)
++{
++	kfree(ptr);
++}
++
++/* BTF & kconfig stubs (Linux 4.14 has no BTF) */
++static bool kp_btf_available(void) { return false; }
++static int kp_btf_type_size(const char *name) { (void)name; return -EOPNOTSUPP; }
++static int kp_btf_member_offset(const char *t, const char *m) { (void)t; (void)m; return -EOPNOTSUPP; }
++static void *kp_btf_raw(void) { return NULL; }
++static int kp_btf_find_type(const char *name, u32 kind) { (void)name; (void)kind; return -EOPNOTSUPP; }
++static int kp_btf_type_info(u32 id, void *out) { (void)id; (void)out; return -EOPNOTSUPP; }
++static int kp_btf_member(u32 id, const char *m, void *out) { (void)id; (void)m; (void)out; return -EOPNOTSUPP; }
++static void kp_btf_skip_mod(void *p) { (void)p; }
++
++static bool kp_kconfig_enabled(const char *k) { (void)k; return false; }
++static const char *kp_kconfig_value(const char *k) { (void)k; return NULL; }
++static const char *kp_kconfig_data(void) { return NULL; }
++static size_t kp_kconfig_size(void) { return 0; }
++
++/* Android / manager compatibility helpers */
++static int kp_android_is_safe_mode(void) { return 0; }
++static uid_t kp_get_trusted_manager_uid(void) { return (uid_t)ksu_manager_appid; }
++static bool kp_is_trusted_manager_uid_android(uid_t uid)
++{
++	if (ksu_manager_appid == -1)
++		return false;
++	return (uid % 100000) == (uid_t)ksu_manager_appid;
++}
++static int kp_noop_int(void) { return 0; }
++static void kp_noop_void(void) {}
++static const char *kp_feature_list_fn(void) { return "kpm,hook,fp_hook,syscall,kstorage,sukisu"; }
++static void *kp_setup_header_fn(void) { return NULL; }
++static void *kp_patch_config_fn(void) { return NULL; }
++static const char *kp_extra_event_init_fn(void) { return "post-fs-data"; }
++static const char *kp_extra_event_init_args_fn(void) { return ""; }
++static int kp_syscall_hook_global_enabled(void) { return 1; }
++static void kp_syscall_hook_set_gate(int enable) { (void)enable; }
++
++/* --------------------------------------------------------------------------
++ * kstorage Key-Value Store (matching KernelPatch v0.14.0 API)
++ * -------------------------------------------------------------------------- */
++
++struct kp_kstorage {
++	struct list_head list;
++	struct rcu_head rcu;
++	int gid;
++	long did;
++	int dlen;
++	u8 data[];
++};
++
++static DEFINE_MUTEX(kp_kstorage_lock);
++static LIST_HEAD(kp_kstorage_list);
++static atomic64_t kp_kstorage_gen = ATOMIC64_INIT(0);
++
++static struct kp_kstorage *kp_get_kstorage(int gid, long did)
++{
++	struct kp_kstorage *ks;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(ks, &kp_kstorage_list, list) {
++		if (ks->gid == gid && ks->did == did) {
++			rcu_read_unlock();
++			return ks;
++		}
++	}
++	rcu_read_unlock();
++	return NULL;
++}
++
++static int kp_write_kstorage(int gid, long did, void *data, int offset,
++			     int len, bool is_user)
++{
++	struct kp_kstorage *old_ks = NULL, *new_ks, *iter;
++	int new_len;
++
++	if (!data || offset < 0 || len < 0 || offset + len > 65536)
++		return -EINVAL;
++
++	mutex_lock(&kp_kstorage_lock);
++	list_for_each_entry(iter, &kp_kstorage_list, list) {
++		if (iter->gid == gid && iter->did == did) {
++			old_ks = iter;
++			break;
++		}
++	}
++
++	new_len = max_t(int, old_ks ? old_ks->dlen : 0, offset + len);
++	new_ks = kzalloc(sizeof(*new_ks) + new_len, GFP_KERNEL);
++	if (!new_ks) {
++		mutex_unlock(&kp_kstorage_lock);
++		return -ENOMEM;
++	}
++
++	new_ks->gid = gid;
++	new_ks->did = did;
++	new_ks->dlen = new_len;
++	if (old_ks && old_ks->dlen > 0)
++		memcpy(new_ks->data, old_ks->data, old_ks->dlen);
++
++	if (len > 0) {
++		if (is_user) {
++			if (copy_from_user(new_ks->data + offset,
++					   (const void __user *)data, len)) {
++				kfree(new_ks);
++				mutex_unlock(&kp_kstorage_lock);
++				return -EFAULT;
++			}
++		} else {
++			memcpy(new_ks->data + offset, data, len);
++		}
++	}
++
++	if (old_ks) {
++		list_replace_rcu(&old_ks->list, &new_ks->list);
++		kfree_rcu(old_ks, rcu);
++	} else {
++		list_add_rcu(&new_ks->list, &kp_kstorage_list);
++	}
++	atomic64_inc(&kp_kstorage_gen);
++	mutex_unlock(&kp_kstorage_lock);
++	return len;
++}
++
++static int kp_read_kstorage(int gid, long did, void *out_data, int offset,
++			    int max_len, bool is_user)
++{
++	struct kp_kstorage *ks;
++	int copy_len;
++
++	if (!out_data || offset < 0 || max_len < 0)
++		return -EINVAL;
++
++	mutex_lock(&kp_kstorage_lock);
++	list_for_each_entry(ks, &kp_kstorage_list, list) {
++		if (ks->gid == gid && ks->did == did) {
++			if (offset >= ks->dlen) {
++				mutex_unlock(&kp_kstorage_lock);
++				return 0;
++			}
++			copy_len = min_t(int, max_len, ks->dlen - offset);
++			if (is_user) {
++				if (copy_to_user((void __user *)out_data,
++						 ks->data + offset, copy_len)) {
++					mutex_unlock(&kp_kstorage_lock);
++					return -EFAULT;
++				}
++			} else {
++				memcpy(out_data, ks->data + offset, copy_len);
++			}
++			mutex_unlock(&kp_kstorage_lock);
++			return copy_len;
++		}
++	}
++	mutex_unlock(&kp_kstorage_lock);
++	return -ENOENT;
++}
++
++static int kp_remove_kstorage(int gid, long did)
++{
++	struct kp_kstorage *ks;
++
++	mutex_lock(&kp_kstorage_lock);
++	list_for_each_entry(ks, &kp_kstorage_list, list) {
++		if (ks->gid == gid && ks->did == did) {
++			list_del_rcu(&ks->list);
++			kfree_rcu(ks, rcu);
++			atomic64_inc(&kp_kstorage_gen);
++			mutex_unlock(&kp_kstorage_lock);
++			return 0;
++		}
++	}
++	mutex_unlock(&kp_kstorage_lock);
++	return -ENOENT;
++}
++
++static int kp_list_kstorage_ids(int gid, long *ids, int ids_len, bool is_user)
++{
++	struct kp_kstorage *ks;
++	int n = 0;
++
++	if (!ids || ids_len <= 0)
++		return -EINVAL;
++
++	mutex_lock(&kp_kstorage_lock);
++	list_for_each_entry(ks, &kp_kstorage_list, list) {
++		if (ks->gid == gid && n < ids_len) {
++			if (is_user) {
++				if (put_user(ks->did, (long __user *)&ids[n])) {
++					mutex_unlock(&kp_kstorage_lock);
++					return -EFAULT;
++				}
++			} else {
++				ids[n] = ks->did;
++			}
++			n++;
++		}
++	}
++	mutex_unlock(&kp_kstorage_lock);
++	return n;
++}
++
++static int __nocfi kp_on_each_kstorage_elem(int gid,
++					   int (*cb)(struct kp_kstorage *, void *),
++					   void *udata)
++{
++	struct kp_kstorage *ks;
++	int ret = 0;
++
++	if (!cb)
++		return -EINVAL;
++
++	mutex_lock(&kp_kstorage_lock);
++	list_for_each_entry(ks, &kp_kstorage_list, list) {
++		if (ks->gid == gid) {
++			ret = cb(ks, udata);
++			if (ret)
++				break;
++		}
++	}
++	mutex_unlock(&kp_kstorage_lock);
++	return ret;
++}
++
++static u64 kp_kstorage_generation(int gid)
++{
++	(void)gid;
++	return (u64)atomic64_read(&kp_kstorage_gen);
++}
++
++/* --------------------------------------------------------------------------
++ * Master KernelPatch v0.14.0 Exported Symbol Table
++ * -------------------------------------------------------------------------- */
++
++static const struct kp_symbol_entry *kp_symbol_list_fn(void);
++static int kp_symbol_count_fn(void);
++static unsigned long kp_symbol_lookup_name_fn(const char *name);
++
++#define KP_SYM_MAX 256
++static struct kp_symbol_entry kp_sym_table[KP_SYM_MAX];
++static int kp_sym_count;
++static DEFINE_MUTEX(kp_init_lock);
++static bool kp_initialized;
++
++static u64 kp_hash_str(const char *s)
++{
++	u64 h = 5381;
++
++	while (*s)
++		h = ((h << 5) + h) + (u8)(*s++);
++	return h;
++}
++
++static void kp_reg_sym(const char *name, const void *addr)
++{
++	struct kp_symbol_entry *e;
++
++	if (kp_sym_count >= KP_SYM_MAX || !name)
++		return;
++	e = &kp_sym_table[kp_sym_count++];
++	strlcpy(e->name, name, sizeof(e->name));
++	e->addr = (uintptr_t)addr;
++	e->hash = kp_hash_str(name);
++}
++
++static const struct kp_symbol_entry *kp_symbol_list_fn(void)
++{
++	kp_compat_init();
++	return kp_sym_table;
++}
++
++static int kp_symbol_count_fn(void)
++{
++	kp_compat_init();
++	return kp_sym_count;
++}
++
++static unsigned long kp_symbol_lookup_name_fn(const char *name)
++{
++	return kp_compat_lookup_symbol(name);
++}
++
++void kp_compat_init(void)
++{
++	size_t i;
++
++	if (likely(READ_ONCE(kp_initialized)))
++		return;
++
++	mutex_lock(&kp_init_lock);
++	if (kp_initialized) {
++		mutex_unlock(&kp_init_lock);
++		return;
++	}
++
++	/* Resolve core kernel pointers for DATA-pointer KP symbols */
++	kp_printk_ptr = (void *)printk;
++	kp_kallsyms_lookup_name_ptr = (void *)kp_kallsyms_lookup_wrapper;
++	kp_kallsyms_on_each_symbol_ptr =
++		(void *)find_kernel_symbol_exact("kallsyms_on_each_symbol");
++	kp_kallsyms_on_each_match_symbol_ptr = NULL;
++	kp_sys_call_table_ptr =
++		(void *)find_kernel_symbol_exact("sys_call_table");
++	kp_compat_sys_call_table_ptr =
++		(void *)find_kernel_symbol_exact("compat_sys_call_table");
++
++	/* Resolve all kf_* function pointers */
++	for (i = 0; i < ARRAY_SIZE(kp_kf_table); i++) {
++		unsigned long addr = find_kernel_symbol_exact(kp_kf_table[i].kern_name);
++
++		if (addr)
++			kp_kf_table[i].fn_ptr = (void *)addr;
++	}
++
++	/* Populate kp_sym_table with exact KP v0.14.0 FUNC / DATA semantics */
++	kp_sym_count = 0;
++
++	/* Core & kallsyms */
++	kp_reg_sym("pgtable_phys", kp_pgtable_phys);
++	kp_reg_sym("pgtable_entry", kp_pgtable_entry);
++	kp_reg_sym("kallsyms_lookup_name_by_suffix", kp_compat_lookup_by_suffix);
++	kp_reg_sym("kallsyms_on_each_match_symbol", &kp_kallsyms_on_each_match_symbol_ptr);
++	kp_reg_sym("endian", &kp_endian);
++	kp_reg_sym("kpver", &kp_kpver);
++	kp_reg_sym("kver", &kp_kver);
++	kp_reg_sym("printk", &kp_printk_ptr);
++	kp_reg_sym("kallsyms_lookup_name", &kp_kallsyms_lookup_name_ptr);
++	kp_reg_sym("kallsyms_on_each_symbol", &kp_kallsyms_on_each_symbol_ptr);
++	kp_reg_sym("setup_header", kp_setup_header_fn);
++
++	/* Hook engine (all direct FUNC) */
++	kp_reg_sym("hook", kpm_hook_inline);
++	kp_reg_sym("unhook", kpm_unhook_inline);
++	kp_reg_sym("hook_prepare", kpm_hook_prepare);
++	kp_reg_sym("hook_install", kpm_hook_install);
++	kp_reg_sym("hook_uninstall", kpm_hook_uninstall);
++	kp_reg_sym("hook_wrap", kpm_hook_wrap);
++	kp_reg_sym("hook_unwrap", kpm_hook_unwrap);
++	kp_reg_sym("hook_unwrap_remove", kpm_hook_unwrap_remove);
++	kp_reg_sym("hook_chain_add", kpm_hook_chain_add);
++	kp_reg_sym("hook_chain_remove", kpm_hook_chain_remove);
++	kp_reg_sym("fp_hook", kpm_fp_hook);
++	kp_reg_sym("fp_unhook", kpm_fp_unhook);
++	kp_reg_sym("fp_hook_wrap", kpm_fp_hook_wrap);
++	kp_reg_sym("fp_hook_unwrap", kpm_fp_hook_unwrap);
++	kp_reg_sym("hotpatch", kpm_hotpatch);
++	kp_reg_sym("hotpatch_nosync", kpm_hotpatch_nosync);
++	kp_reg_sym("branch_relative", kpm_branch_relative);
++	kp_reg_sym("branch_absolute", kpm_branch_absolute);
++	kp_reg_sym("ret_absolute", kpm_ret_absolute);
++
++	/* Syscall hooks & raw syscalls */
++	kp_reg_sym("hook_syscalln", kpm_hook_syscalln);
++	kp_reg_sym("unhook_syscalln", kpm_unhook_syscalln);
++	kp_reg_sym("hook_compat_syscalln", kpm_hook_compat_syscalln);
++	kp_reg_sym("unhook_compat_syscalln", kpm_unhook_compat_syscalln);
++	kp_reg_sym("hook_syscalln_legacy", kpm_hook_syscalln);
++	kp_reg_sym("hook_syscalln_override", kpm_hook_syscalln);
++	kp_reg_sym("fp_wrap_syscalln", kpm_fp_wrap_syscalln);
++	kp_reg_sym("fp_unwrap_syscalln", kpm_fp_unwrap_syscalln);
++	kp_reg_sym("inline_wrap_syscalln", kpm_inline_wrap_syscalln);
++	kp_reg_sym("inline_unwrap_syscalln", kpm_inline_unwrap_syscalln);
++	kp_reg_sym("syscalln_addr", kpm_syscalln_addr);
++	kp_reg_sym("raw_syscall0", kpm_raw_syscall0);
++	kp_reg_sym("raw_syscall1", kpm_raw_syscall1);
++	kp_reg_sym("raw_syscall2", kpm_raw_syscall2);
++	kp_reg_sym("raw_syscall3", kpm_raw_syscall3);
++	kp_reg_sym("raw_syscall4", kpm_raw_syscall4);
++	kp_reg_sym("raw_syscall5", kpm_raw_syscall5);
++	kp_reg_sym("raw_syscall6", kpm_raw_syscall6);
++	kp_reg_sym("syscall_dispatch_init", kp_noop_int);
++	kp_reg_sym("syscall_hook_set_gate", kp_syscall_hook_set_gate);
++	kp_reg_sym("syscall_hook_global_enabled", kp_syscall_hook_global_enabled);
++	kp_reg_sym("has_syscall_wrapper", &kp_has_syscall_wrapper);
++	kp_reg_sym("has_config_compat", &kp_has_config_compat);
++	kp_reg_sym("sys_call_table", &kp_sys_call_table_ptr);
++	kp_reg_sym("compat_sys_call_table", &kp_compat_sys_call_table_ptr);
++	kp_reg_sym("syscall_name_table", &kp_syscall_name_table_ptr);
++	kp_reg_sym("compat_syscall_name_table", &kp_compat_syscall_name_table_ptr);
++	kp_reg_sym("syscalln_name_addr", &kp_syscalln_name_addr_ptr);
++
++	/* Symbol/feature introspection */
++	kp_reg_sym("patch_config", kp_patch_config_fn);
++	kp_reg_sym("kp_feature_list", kp_feature_list_fn);
++	kp_reg_sym("kp_symbol_list", kp_symbol_list_fn);
++	kp_reg_sym("kp_symbol_count", kp_symbol_count_fn);
++	kp_reg_sym("symbol_lookup_name", kp_symbol_lookup_name_fn);
++	kp_reg_sym("extra_event_init", kp_extra_event_init_fn);
++	kp_reg_sym("extra_event_init_args", kp_extra_event_init_args_fn);
++
++	/* kstorage */
++	kp_reg_sym("write_kstorage", kp_write_kstorage);
++	kp_reg_sym("read_kstorage", kp_read_kstorage);
++	kp_reg_sym("get_kstorage", kp_get_kstorage);
++	kp_reg_sym("remove_kstorage", kp_remove_kstorage);
++	kp_reg_sym("list_kstorage_ids", kp_list_kstorage_ids);
++	kp_reg_sym("on_each_kstorage_elem", kp_on_each_kstorage_elem);
++	kp_reg_sym("kstorage_generation", kp_kstorage_generation);
++
++	/* BTF & kconfig stubs */
++	kp_reg_sym("kp_btf_available", kp_btf_available);
++	kp_reg_sym("kp_btf_type_size", kp_btf_type_size);
++	kp_reg_sym("kp_btf_member_offset", kp_btf_member_offset);
++	kp_reg_sym("kp_btf_raw", kp_btf_raw);
++	kp_reg_sym("kp_btf_find_type", kp_btf_find_type);
++	kp_reg_sym("kp_btf_type_info", kp_btf_type_info);
++	kp_reg_sym("kp_btf_member", kp_btf_member);
++	kp_reg_sym("kp_btf_skip_mod", kp_btf_skip_mod);
++	kp_reg_sym("kp_kconfig_available", &kp_kconfig_available);
++	kp_reg_sym("kp_kconfig_enabled", kp_kconfig_enabled);
++	kp_reg_sym("kp_kconfig_value", kp_kconfig_value);
++	kp_reg_sym("kp_kconfig_data", kp_kconfig_data);
++	kp_reg_sym("kp_kconfig_size", kp_kconfig_size);
++
++	/* Core task / uaccess / allocator / Android helpers */
++	kp_reg_sym("task_ext_size", kp_task_ext_size);
++	kp_reg_sym("current_uid", kp_current_uid);
++	kp_reg_sym("get_random_u64", kp_get_random_u64);
++	kp_reg_sym("copy_to_user_stack", kp_copy_to_user_stack);
++	kp_reg_sym("_task_pt_reg", kp_task_pt_reg);
++	kp_reg_sym("compat_strncpy_from_user", kp_compat_strncpy_from_user);
++	kp_reg_sym("compat_copy_to_user", kp_compat_copy_to_user);
++	kp_reg_sym("notify_modules_event", &kp_notify_modules_event);
++	kp_reg_sym("kp_malloc", kp_malloc_fn);
++	kp_reg_sym("kp_zalloc", kp_zalloc_fn);
++	kp_reg_sym("kp_free", kp_free_fn);
++	kp_reg_sym("android_is_safe_mode", kp_android_is_safe_mode);
++	kp_reg_sym("load_ap_kpm_modules", kp_noop_int);
++	kp_reg_sym("load_ap_package_config", kp_noop_int);
++	kp_reg_sym("get_trusted_manager_uid", kp_get_trusted_manager_uid);
++	kp_reg_sym("is_trusted_manager_uid_android", kp_is_trusted_manager_uid_android);
++	kp_reg_sym("refresh_trusted_manager_uid", kp_noop_void);
++
++	/* Struct offsets (DATA) */
++	kp_reg_sym("stack_end_offset", &kp_stack_end_offset);
++	kp_reg_sym("stack_in_task_offset", &kp_stack_in_task_offset);
++	kp_reg_sym("task_in_thread_info_offset", &kp_task_in_thread_info_offset);
++	kp_reg_sym("sp_el0_is_thread_info", &kp_sp_el0_is_thread_info);
++	kp_reg_sym("sp_el0_is_current", &kp_sp_el0_is_current);
++	kp_reg_sym("thread_info_in_task", &kp_thread_info_in_task);
++	kp_reg_sym("thread_size", &kp_thread_size);
++	kp_reg_sym("cred_offset", &kp_cred_off);
++	kp_reg_sym("task_struct_offset", &kp_task_off);
++	kp_reg_sym("mm_struct_offset", &kp_mm_off);
++
++	/* SukiSU native extension symbols */
++	kp_reg_sym("sukisu_compact_find_symbol", sukisu_compact_find_symbol);
++	kp_reg_sym("sukisu_super_find_struct", sukisu_super_find_struct);
++	kp_reg_sym("sukisu_super_access", sukisu_super_access);
++	kp_reg_sym("sukisu_super_container_of", sukisu_super_container_of);
++	kp_reg_sym("kpm_control1", kpm_runtime_control1);
++
++	/* All kf_* function pointer slots (export address of the fn_ptr slot!) */
++	for (i = 0; i < ARRAY_SIZE(kp_kf_table); i++)
++		kp_reg_sym(kp_kf_table[i].kp_name, &kp_kf_table[i].fn_ptr);
++
++	smp_wmb();
++	WRITE_ONCE(kp_initialized, true);
++	mutex_unlock(&kp_init_lock);
++}
++
++unsigned long kp_compat_lookup_symbol(const char *name)
++{
++	int i;
++	u64 h;
++
++	if (!name || !name[0])
++		return 0;
++
++	kp_compat_init();
++	h = kp_hash_str(name);
++
++	for (i = 0; i < kp_sym_count; i++) {
++		if (kp_sym_table[i].hash == h &&
++		    strcmp(kp_sym_table[i].name, name) == 0)
++			return kp_sym_table[i].addr;
++	}
++	return 0;
++}
+diff --git a/kernel/extension/kpm/kpm.c b/kernel/extension/kpm/kpm.c
+index b7a052f6..bc00ea37 100644
+--- a/kernel/extension/kpm/kpm.c
++++ b/kernel/extension/kpm/kpm.c
+@@ -7,12 +7,16 @@
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+ #include <linux/kernel.h>
++#include <linux/version.h>
+ #ifdef CONFIG_ARM64
+ #include <asm/ptrace.h>
+ #endif
+ #include "infra/symbol_resolver.h"
+ #include "kpm.h"
+ #include "bridge.h"
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++#include "kpm_internal.h"
++#endif
+ 
+ #define KPM_NAME_LEN 32
+ #define KPM_ARGS_LEN 1024
+@@ -24,7 +28,9 @@
+ long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long a2,
+                               unsigned long a3, unsigned long a4)
+ {
+-#ifdef CONFIG_ARM64
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++    return kpm_runtime_dispatch(op, a1, a2, a3, a4);
++#elif defined(CONFIG_ARM64)
+     typedef long (*handler_t)(const struct pt_regs *);
+     static handler_t handler;
+     struct pt_regs regs = { 0 };
+@@ -128,8 +134,7 @@ static int handle_kpm(const struct ksu_kpm_cmd *cmd)
+         if (!buf) return -ENOMEM;
+         args = buf + size;
+         rc = copy_string(buf, arg1, size, false);
+-        if (!rc) rc = copy_string(args, arg2, KPM_ARGS_LEN,
+-                                  cmd->control_code == SUKISU_KPM_LOAD);
++        if (!rc) rc = copy_string(args, arg2, KPM_ARGS_LEN, true);
+         if (!rc) rc = sukisu_kpm_bridge(cmd->control_code, (unsigned long)buf,
+                                         (unsigned long)args, 0, 0);
+         kfree(buf);
+@@ -179,7 +184,11 @@ int do_kpm(void __user *arg)
+     int result;
+     /* Called only through the manager_or_root-authorized extension ioctl. */
+     if (copy_from_user(&cmd, arg, sizeof(cmd))) return -EFAULT;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
+     if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;
++#else
++    if (!access_ok(VERIFY_WRITE, u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;
++#endif
+     result = handle_kpm(&cmd);
+     return copy_to_user(u64_to_user_ptr(cmd.result_code), &result, sizeof(result)) ? -EFAULT : 0;
+ }
+diff --git a/kernel/extension/kpm/kpm_hook.c b/kernel/extension/kpm/kpm_hook.c
+new file mode 100644
+index 00000000..afe845e3
+--- /dev/null
++++ b/kernel/extension/kpm/kpm_hook.c
+@@ -0,0 +1,1236 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Native Linux 4.14 ARM64 KPM Hook Engine.
++ *
++ * Provides KernelPatch v0.14.0 compatible:
++ *   - Inline hooks (hook / unhook / hook_prepare / hook_install / hook_uninstall)
++ *   - Wrapped hook chains (hook_wrap / hook_unwrap_remove / hook_chain_add/remove)
++ *   - Function-pointer hooks (fp_hook / fp_unhook / fp_hook_wrap / fp_hook_unwrap)
++ *   - Syscall table hooks (hook_syscalln / hook_compat_syscalln / raw_syscall0..6)
++ *   - Low-level patch helpers (hotpatch / hotpatch_nosync / branch_relative / ...)
++ *
++ * Uses phys_from_virt() + FIX_TEXT_POKE0 + stop_machine() so patching works
++ * uniformly across kernel .text, huge-page .rodata (sys_call_table), and
++ * module_alloc() memory under CONFIG_STRICT_KERNEL_RWX=y & CONFIG_STRICT_MODULE_RWX=y.
++ */
++
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/rcupdate.h>
++#include <linux/stop_machine.h>
++#include <linux/moduleloader.h>
++#include <linux/set_memory.h>
++#include <linux/uaccess.h>
++#include <linux/spinlock.h>
++#include <linux/errno.h>
++#include <linux/bug.h>
++#include <asm/cacheflush.h>
++#include <asm/fixmap.h>
++#include <asm/insn.h>
++#include <asm/unistd.h>
++
++#include "hook/patch_memory.h"
++#include "infra/symbol_resolver.h"
++#include "kpm_internal.h"
++
++#define KPM_TRAMP_SLOT_SIZE   256
++#define KPM_TRAMP_SLOTS_PAGE  (PAGE_SIZE / KPM_TRAMP_SLOT_SIZE)
++#define KPM_NOP_INSN          0xD503201FU
++
++struct kpm_tramp_page {
++	void *base;
++	unsigned long bitmap;
++	struct list_head list;
++};
++
++struct kpm_inline_entry {
++	void *func;
++	void *replace;
++	void *relo_buf;        /* RX trampoline slot executing relocated prologue */
++	u32 orig_insns[4];
++	int patch_cnt;         /* 1 (B rel26) or 4 (LDR+BR+quad) */
++	struct list_head list;
++};
++
++static DEFINE_MUTEX(kpm_hook_lock);
++static DEFINE_RAW_SPINLOCK(kpm_poke_lock);
++static LIST_HEAD(kpm_tramp_pages);
++static LIST_HEAD(kpm_inline_list);
++static LIST_HEAD(kpm_chain_list);
++
++/* --------------------------------------------------------------------------
++ * Atomic & fixmap memory patching (page-boundary and huge-page .rodata safe)
++ * -------------------------------------------------------------------------- */
++
++struct kpm_patch_ctx {
++	void *dst;
++	const void *src;
++	size_t len;
++	bool flush_icache;
++	atomic_t cpu_count;
++};
++
++static int kpm_write_via_fixmap(void *dst, const void *src, size_t len,
++				bool flush_icache)
++{
++	unsigned long cur = (unsigned long)dst;
++	unsigned long end = cur + len;
++	const u8 *s = (const u8 *)src;
++	int ret = 0;
++
++	while (cur < end) {
++		unsigned long next_page = (cur & PAGE_MASK) + PAGE_SIZE;
++		size_t chunk = min_t(size_t, end - cur, next_page - cur);
++		int phy_err = 0;
++		unsigned long phy = phys_from_virt(cur, &phy_err);
++		void *map;
++
++		if (phy_err)
++			return phy_err;
++
++		map = (void *)set_fixmap_offset(FIX_TEXT_POKE0, phy);
++		ret = (int)probe_kernel_write(map, s, chunk);
++		clear_fixmap(FIX_TEXT_POKE0);
++		if (ret)
++			return ret;
++
++		cur += chunk;
++		s += chunk;
++	}
++
++	if (flush_icache)
++		flush_icache_range((unsigned long)dst, (unsigned long)dst + len);
++	else
++		__flush_dcache_area(dst, len);
++
++	return 0;
++}
++
++static int kpm_patch_stop_cb(void *arg)
++{
++	struct kpm_patch_ctx *ctx = arg;
++	int ret = 0;
++
++	if (atomic_inc_return(&ctx->cpu_count) == num_online_cpus()) {
++		ret = kpm_write_via_fixmap(ctx->dst, ctx->src, ctx->len,
++					   ctx->flush_icache);
++		atomic_inc(&ctx->cpu_count);
++	} else {
++		while (atomic_read(&ctx->cpu_count) <= num_online_cpus())
++			cpu_relax();
++		isb();
++	}
++
++	return ret;
++}
++
++int kpm_patch_bytes_atomic(void *dst, const void *src, size_t len,
++			   bool flush_icache)
++{
++	struct kpm_patch_ctx ctx = {
++		.dst = dst,
++		.src = src,
++		.len = len,
++		.flush_icache = flush_icache,
++		.cpu_count = ATOMIC_INIT(0),
++	};
++
++	if (!dst || !src || !len)
++		return -EINVAL;
++
++	return stop_machine(kpm_patch_stop_cb, &ctx, cpu_online_mask);
++}
++
++int kpm_hotpatch_nosync(void *addr, u32 insn)
++{
++	unsigned long flags;
++	__le32 val = cpu_to_le32(insn);
++	int ret;
++
++	if (!addr || ((unsigned long)addr & 3))
++		return -EINVAL;
++
++	raw_spin_lock_irqsave(&kpm_poke_lock, flags);
++	ret = kpm_write_via_fixmap(addr, &val, sizeof(val), true);
++	raw_spin_unlock_irqrestore(&kpm_poke_lock, flags);
++	return ret;
++}
++
++int kpm_hotpatch(void *addr, u32 insn)
++{
++	__le32 val = cpu_to_le32(insn);
++
++	if (!addr || ((unsigned long)addr & 3))
++		return -EINVAL;
++
++	return kpm_patch_bytes_atomic(addr, &val, sizeof(val), true);
++}
++
++/* --------------------------------------------------------------------------
++ * Permanent R-X Trampoline Pool (never W+X; populated via FIX_TEXT_POKE0)
++ * -------------------------------------------------------------------------- */
++
++static void *kpm_tramp_alloc_locked(void)
++{
++	struct kpm_tramp_page *pg;
++	int bit;
++
++	list_for_each_entry(pg, &kpm_tramp_pages, list) {
++		bit = find_first_zero_bit(&pg->bitmap, KPM_TRAMP_SLOTS_PAGE);
++		if (bit < KPM_TRAMP_SLOTS_PAGE) {
++			__set_bit(bit, &pg->bitmap);
++			return (u8 *)pg->base + bit * KPM_TRAMP_SLOT_SIZE;
++		}
++	}
++
++	pg = kzalloc(sizeof(*pg), GFP_KERNEL);
++	if (!pg)
++		return NULL;
++
++	pg->base = module_alloc(PAGE_SIZE);
++	if (!pg->base) {
++		kfree(pg);
++		return NULL;
++	}
++
++	memset(pg->base, 0, PAGE_SIZE);
++	flush_icache_range((unsigned long)pg->base,
++			   (unsigned long)pg->base + PAGE_SIZE);
++	set_memory_ro((unsigned long)pg->base, 1);
++	set_memory_x((unsigned long)pg->base, 1);
++
++	__set_bit(0, &pg->bitmap);
++	list_add(&pg->list, &kpm_tramp_pages);
++	return pg->base;
++}
++
++static void kpm_tramp_free_locked(void *slot)
++{
++	struct kpm_tramp_page *pg;
++
++	if (!slot)
++		return;
++
++	list_for_each_entry(pg, &kpm_tramp_pages, list) {
++		unsigned long base = (unsigned long)pg->base;
++		unsigned long addr = (unsigned long)slot;
++
++		if (addr >= base && addr < base + PAGE_SIZE) {
++			int bit = (addr - base) / KPM_TRAMP_SLOT_SIZE;
++
++			__clear_bit(bit, &pg->bitmap);
++			return;
++		}
++	}
++}
++
++static int kpm_write_rx_slot(void *slot, const void *buf, size_t len)
++{
++	unsigned long flags;
++	int ret;
++
++	if (len > KPM_TRAMP_SLOT_SIZE)
++		return -ENOSPC;
++
++	raw_spin_lock_irqsave(&kpm_poke_lock, flags);
++	ret = kpm_write_via_fixmap(slot, buf, len, true);
++	raw_spin_unlock_irqrestore(&kpm_poke_lock, flags);
++	return ret;
++}
++
++/* --------------------------------------------------------------------------
++ * AArch64 Instruction Encoding & Prologue Relocation
++ * -------------------------------------------------------------------------- */
++
++static inline s64 kpm_sign_extend(u64 val, int bits)
++{
++	return (s64)(val << (64 - bits)) >> (64 - bits);
++}
++
++static inline bool kpm_in_b26_range(u64 src, u64 dst)
++{
++	s64 diff = (s64)(dst - src);
++
++	return !(diff & 3) && diff >= -(1LL << 27) && diff < (1LL << 27);
++}
++
++static inline u32 kpm_encode_b(u64 src, u64 dst, bool link)
++{
++	s64 diff = (s64)(dst - src);
++	u32 op = link ? 0x94000000U : 0x14000000U;
++
++	return op | (((u32)(diff >> 2)) & 0x03FFFFFFU);
++}
++
++static inline u32 kpm_encode_ldr_lit64(u32 rt, s64 byte_off)
++{
++	return 0x58000000U | ((((u32)(byte_off >> 2)) & 0x7FFFFU) << 5) | (rt & 31);
++}
++
++static inline u32 kpm_encode_br(u32 rn)
++{
++	return 0xD61F0000U | ((rn & 31) << 5);
++}
++
++int kpm_branch_relative(u32 *buf, u64 src_addr, u64 dst_addr)
++{
++	if (!buf || !kpm_in_b26_range(src_addr, dst_addr))
++		return 0;
++
++	buf[0] = kpm_encode_b(src_addr, dst_addr, false);
++	return 1;
++}
++
++int kpm_branch_absolute(u32 *buf, u64 addr)
++{
++	if (!buf)
++		return 0;
++
++	/* ldr x16, #8; br x16; .quad addr */
++	buf[0] = kpm_encode_ldr_lit64(16, 8);
++	buf[1] = kpm_encode_br(16);
++	buf[2] = (u32)(addr & 0xFFFFFFFFU);
++	buf[3] = (u32)(addr >> 32);
++	return 4;
++}
++
++int kpm_ret_absolute(u32 *buf, u64 addr)
++{
++	if (!buf)
++		return 0;
++
++	/* ldr x16, #8; ret x16; .quad addr */
++	buf[0] = kpm_encode_ldr_lit64(16, 8);
++	buf[1] = 0xD65F0000U | (16U << 5);
++	buf[2] = (u32)(addr & 0xFFFFFFFFU);
++	buf[3] = (u32)(addr >> 32);
++	return 4;
++}
++
++struct kpm_relo_writer {
++	u32 *buf;
++	u64 base_pc;
++	int pos;
++	int cap;
++};
++
++static int rw_emit32(struct kpm_relo_writer *w, u32 insn)
++{
++	if (w->pos >= w->cap)
++		return KPM_HOOK_NO_MEM;
++	w->buf[w->pos++] = insn;
++	return 0;
++}
++
++static int rw_emit_quad(struct kpm_relo_writer *w, u64 val)
++{
++	if (w->pos + 2 > w->cap)
++		return KPM_HOOK_NO_MEM;
++	w->buf[w->pos++] = (u32)(val & 0xFFFFFFFFU);
++	w->buf[w->pos++] = (u32)(val >> 32);
++	return 0;
++}
++
++static inline u64 rw_pc(const struct kpm_relo_writer *w)
++{
++	return w->base_pc + (u64)w->pos * 4;
++}
++
++/* Emit an unconditional jump to target using x16 (or B if in +/-128MB range) */
++static int rw_emit_jump(struct kpm_relo_writer *w, u64 target)
++{
++	u64 ldr_pc, quad_pc;
++	int ldr_idx;
++
++	if (kpm_in_b26_range(rw_pc(w), target))
++		return rw_emit32(w, kpm_encode_b(rw_pc(w), target, false));
++
++	ldr_idx = w->pos;
++	ldr_pc = rw_pc(w);
++	if (rw_emit32(w, 0))
++		return KPM_HOOK_NO_MEM;
++	if (rw_emit32(w, kpm_encode_br(16)))
++		return KPM_HOOK_NO_MEM;
++	if (rw_pc(w) & 4) {
++		if (rw_emit32(w, KPM_NOP_INSN))
++			return KPM_HOOK_NO_MEM;
++	}
++	quad_pc = rw_pc(w);
++	if (rw_emit_quad(w, target))
++		return KPM_HOOK_NO_MEM;
++
++	w->buf[ldr_idx] = kpm_encode_ldr_lit64(16, (s64)(quad_pc - ldr_pc));
++	return 0;
++}
++
++/* Load a 64-bit constant into register rd without clobbering any other reg */
++static int rw_emit_load_u64(struct kpm_relo_writer *w, u32 rd, u64 val)
++{
++	u64 ldr_pc, b_pc, quad_pc, after_pc;
++	int ldr_idx, b_idx;
++
++	if (rd == 31)
++		return rw_emit32(w, KPM_NOP_INSN);
++
++	ldr_idx = w->pos;
++	ldr_pc = rw_pc(w);
++	if (rw_emit32(w, 0))
++		return KPM_HOOK_NO_MEM;
++	b_idx = w->pos;
++	b_pc = rw_pc(w);
++	if (rw_emit32(w, 0))
++		return KPM_HOOK_NO_MEM;
++	if (rw_pc(w) & 4) {
++		if (rw_emit32(w, KPM_NOP_INSN))
++			return KPM_HOOK_NO_MEM;
++	}
++	quad_pc = rw_pc(w);
++	if (rw_emit_quad(w, val))
++		return KPM_HOOK_NO_MEM;
++	after_pc = rw_pc(w);
++
++	w->buf[ldr_idx] = kpm_encode_ldr_lit64(rd, (s64)(quad_pc - ldr_pc));
++	w->buf[b_idx] = kpm_encode_b(b_pc, after_pc, false);
++	return 0;
++}
++
++/* Emit a call (BL) to target; sets x30 to instruction right after sequence */
++static int rw_emit_call(struct kpm_relo_writer *w, u64 target)
++{
++	u64 adr_pc, ldr_pc, quad_pc, after_pc;
++	int adr_idx, ldr_idx;
++	s64 adr_off;
++
++	if (kpm_in_b26_range(rw_pc(w), target))
++		return rw_emit32(w, kpm_encode_b(rw_pc(w), target, true));
++
++	adr_idx = w->pos;
++	adr_pc = rw_pc(w);
++	if (rw_emit32(w, 0))
++		return KPM_HOOK_NO_MEM;
++	ldr_idx = w->pos;
++	ldr_pc = rw_pc(w);
++	if (rw_emit32(w, 0))
++		return KPM_HOOK_NO_MEM;
++	if (rw_emit32(w, kpm_encode_br(16)))
++		return KPM_HOOK_NO_MEM;
++	if (rw_pc(w) & 4) {
++		if (rw_emit32(w, KPM_NOP_INSN))
++			return KPM_HOOK_NO_MEM;
++	}
++	quad_pc = rw_pc(w);
++	if (rw_emit_quad(w, target))
++		return KPM_HOOK_NO_MEM;
++	after_pc = rw_pc(w);
++
++	adr_off = (s64)(after_pc - adr_pc);
++	w->buf[adr_idx] = 0x1000001EU |
++			  (((u32)(adr_off & 0x3)) << 29) |
++			  ((((u32)(adr_off >> 2)) & 0x7FFFFU) << 5);
++	w->buf[ldr_idx] = kpm_encode_ldr_lit64(16, (s64)(quad_pc - ldr_pc));
++	return 0;
++}
++
++static int kpm_relocate_insn(struct kpm_relo_writer *w, u32 insn, u64 orig_pc)
++{
++	/* 1. B imm26 / BL imm26 */
++	if ((insn & 0x7C000000U) == 0x14000000U) {
++		bool is_bl = (insn & 0x80000000U) != 0;
++		s64 off = kpm_sign_extend(insn & 0x03FFFFFFU, 26) << 2;
++		u64 target = orig_pc + off;
++
++		return is_bl ? rw_emit_call(w, target) : rw_emit_jump(w, target);
++	}
++
++	/* 2. B.cond imm19 */
++	if ((insn & 0xFF000010U) == 0x54000000U) {
++		u32 cond = insn & 0xFU;
++		s64 off = kpm_sign_extend((insn >> 5) & 0x7FFFFU, 19) << 2;
++		u64 target = orig_pc + off;
++		int br_idx;
++		u64 br_pc, after_pc;
++		s64 skip_off;
++
++		if (cond >= 14)
++			return rw_emit_jump(w, target);
++
++		br_idx = w->pos;
++		br_pc = rw_pc(w);
++		if (rw_emit32(w, 0))
++			return KPM_HOOK_NO_MEM;
++		if (rw_emit_jump(w, target))
++			return KPM_HOOK_NO_MEM;
++		after_pc = rw_pc(w);
++		skip_off = (s64)(after_pc - br_pc);
++		w->buf[br_idx] = 0x54000000U |
++				 ((((u32)(skip_off >> 2)) & 0x7FFFFU) << 5) |
++				 (cond ^ 1U);
++		return 0;
++	}
++
++	/* 3. CBZ / CBNZ */
++	if ((insn & 0x7E000000U) == 0x34000000U) {
++		s64 off = kpm_sign_extend((insn >> 5) & 0x7FFFFU, 19) << 2;
++		u64 target = orig_pc + off;
++		int br_idx;
++		u64 br_pc, after_pc;
++		s64 skip_off;
++
++		br_idx = w->pos;
++		br_pc = rw_pc(w);
++		if (rw_emit32(w, 0))
++			return KPM_HOOK_NO_MEM;
++		if (rw_emit_jump(w, target))
++			return KPM_HOOK_NO_MEM;
++		after_pc = rw_pc(w);
++		skip_off = (s64)(after_pc - br_pc);
++		w->buf[br_idx] = ((insn ^ (1U << 24)) & 0xFF00001FU) |
++				 ((((u32)(skip_off >> 2)) & 0x7FFFFU) << 5);
++		return 0;
++	}
++
++	/* 4. TBZ / TBNZ */
++	if ((insn & 0x7E000000U) == 0x36000000U) {
++		s64 off = kpm_sign_extend((insn >> 5) & 0x3FFFU, 14) << 2;
++		u64 target = orig_pc + off;
++		int br_idx;
++		u64 br_pc, after_pc;
++		s64 skip_off;
++
++		br_idx = w->pos;
++		br_pc = rw_pc(w);
++		if (rw_emit32(w, 0))
++			return KPM_HOOK_NO_MEM;
++		if (rw_emit_jump(w, target))
++			return KPM_HOOK_NO_MEM;
++		after_pc = rw_pc(w);
++		skip_off = (s64)(after_pc - br_pc);
++		w->buf[br_idx] = ((insn ^ (1U << 24)) & 0xFFF8001FU) |
++				 ((((u32)(skip_off >> 2)) & 0x3FFFU) << 5);
++		return 0;
++	}
++
++	/* 5. ADR / ADRP */
++	if ((insn & 0x1F000000U) == 0x10000000U) {
++		bool is_adrp = (insn & 0x80000000U) != 0;
++		u32 rd = insn & 0x1FU;
++		u64 immlo = (insn >> 29) & 0x3U;
++		u64 immhi = (insn >> 5) & 0x7FFFFU;
++		s64 imm21 = kpm_sign_extend((immhi << 2) | immlo, 21);
++		u64 target = is_adrp ? ((orig_pc & ~0xFFFULL) + ((u64)imm21 << 12))
++				     : (orig_pc + (u64)imm21);
++
++		return rw_emit_load_u64(w, rd, target);
++	}
++
++	/* 6. LDR / LDRSW / PRFM (literal, V=0) */
++	if ((insn & 0x3F000000U) == 0x18000000U) {
++		u32 opc = (insn >> 30) & 3U;
++		u32 rt = insn & 0x1FU;
++		s64 off = kpm_sign_extend((insn >> 5) & 0x7FFFFU, 19) << 2;
++		u64 target = orig_pc + off;
++		u32 deref_insn;
++		int ldr_idx, b_idx;
++		u64 ldr_pc, b_pc, quad_pc, after_pc;
++
++		if (opc == 3 || rt == 31)
++			return rw_emit32(w, KPM_NOP_INSN);
++
++		if (opc == 0)
++			deref_insn = 0xB9400000U | (rt << 5) | rt; /* ldr Wt, [Xt] */
++		else if (opc == 1)
++			deref_insn = 0xF9400000U | (rt << 5) | rt; /* ldr Xt, [Xt] */
++		else
++			deref_insn = 0xB9800000U | (rt << 5) | rt; /* ldrsw Xt, [Xt] */
++
++		ldr_idx = w->pos;
++		ldr_pc = rw_pc(w);
++		if (rw_emit32(w, 0))
++			return KPM_HOOK_NO_MEM;
++		if (rw_emit32(w, deref_insn))
++			return KPM_HOOK_NO_MEM;
++		b_idx = w->pos;
++		b_pc = rw_pc(w);
++		if (rw_emit32(w, 0))
++			return KPM_HOOK_NO_MEM;
++		if (rw_pc(w) & 4) {
++			if (rw_emit32(w, KPM_NOP_INSN))
++				return KPM_HOOK_NO_MEM;
++		}
++		quad_pc = rw_pc(w);
++		if (rw_emit_quad(w, target))
++			return KPM_HOOK_NO_MEM;
++		after_pc = rw_pc(w);
++
++		w->buf[ldr_idx] = kpm_encode_ldr_lit64(rt, (s64)(quad_pc - ldr_pc));
++		w->buf[b_idx] = kpm_encode_b(b_pc, after_pc, false);
++		return 0;
++	}
++
++	/* 7. SIMD/FP literal load is unsupported in prologues */
++	if ((insn & 0x3F000000U) == 0x1C000000U)
++		return KPM_HOOK_BAD_RELO;
++
++	/* 8. Non-PC-relative instruction: copy verbatim */
++	return rw_emit32(w, insn);
++}
++
++static int kpm_build_relo_tramp(void *func, int patch_cnt, u32 *orig_insns,
++				void *relo_slot)
++{
++	u32 tmp[KPM_TRAMP_SLOT_SIZE / 4];
++	struct kpm_relo_writer w = {
++		.buf = tmp,
++		.base_pc = (u64)relo_slot,
++		.pos = 0,
++		.cap = KPM_TRAMP_SLOT_SIZE / 4,
++	};
++	int i, err;
++
++	for (i = 0; i < patch_cnt; i++) {
++		u64 orig_pc = (u64)func + (u64)i * 4;
++
++		err = kpm_relocate_insn(&w, orig_insns[i], orig_pc);
++		if (err)
++			return err;
++	}
++
++	err = rw_emit_jump(&w, (u64)func + (u64)patch_cnt * 4);
++	if (err)
++		return err;
++
++	return kpm_write_rx_slot(relo_slot, tmp, (size_t)w.pos * 4);
++}
++
++/* Build a 32-byte RX stub: x16 = chain; x17 = kpm_transit_entry; br x17 */
++static int kpm_build_chain_stub(void *stub_slot, struct kpm_hook_chain *chain)
++{
++	u32 stub[8];
++	u64 c_addr = (u64)chain;
++	u64 t_addr = (u64)kpm_transit_entry;
++
++	stub[0] = kpm_encode_ldr_lit64(16, 16); /* +0x00 -> +0x10 */
++	stub[1] = kpm_encode_ldr_lit64(17, 20); /* +0x04 -> +0x18 */
++	stub[2] = kpm_encode_br(17);            /* +0x08 */
++	stub[3] = KPM_NOP_INSN;                 /* +0x0C */
++	stub[4] = (u32)(c_addr & 0xFFFFFFFFU);  /* +0x10 */
++	stub[5] = (u32)(c_addr >> 32);          /* +0x14 */
++	stub[6] = (u32)(t_addr & 0xFFFFFFFFU);  /* +0x18 */
++	stub[7] = (u32)(t_addr >> 32);          /* +0x1C */
++
++	return kpm_write_rx_slot(stub_slot, stub, sizeof(stub));
++}
++
++/* --------------------------------------------------------------------------
++ * Inline Hook Core (hook / unhook / hook_prepare / hook_install / uninstall)
++ * -------------------------------------------------------------------------- */
++
++static struct kpm_inline_entry *kpm_find_inline_locked(void *func)
++{
++	struct kpm_inline_entry *e;
++
++	list_for_each_entry(e, &kpm_inline_list, list) {
++		if (e->func == func)
++			return e;
++	}
++	return NULL;
++}
++
++static kpm_hook_err_t kpm_hook_inline_locked(void *func, void *replace,
++					     void **backup)
++{
++	struct kpm_inline_entry *e;
++	u32 patch_insns[4];
++	int patch_cnt;
++	int i, err;
++
++	if (!func || !replace)
++		return KPM_HOOK_INPUT_NULL;
++	if (((unsigned long)func & 3) || ((unsigned long)replace & 3))
++		return KPM_HOOK_BAD_ADDRESS;
++	if (kpm_find_inline_locked(func))
++		return KPM_HOOK_DUPLICATED;
++
++	e = kzalloc(sizeof(*e), GFP_KERNEL);
++	if (!e)
++		return KPM_HOOK_NO_MEM;
++
++	e->func = func;
++	e->replace = replace;
++	e->relo_buf = kpm_tramp_alloc_locked();
++	if (!e->relo_buf) {
++		kfree(e);
++		return KPM_HOOK_TRANSIT_NO_MEM;
++	}
++
++	/* Prefer single 4-byte B instruction when target is within +/-128 MB */
++	if (kpm_in_b26_range((u64)func, (u64)replace)) {
++		patch_cnt = kpm_branch_relative(patch_insns, (u64)func, (u64)replace);
++	} else {
++		patch_cnt = kpm_branch_absolute(patch_insns, (u64)replace);
++	}
++	e->patch_cnt = patch_cnt;
++
++	for (i = 0; i < patch_cnt; i++) {
++		if (probe_kernel_read(&e->orig_insns[i],
++				      (u32 *)func + i, sizeof(u32))) {
++			kpm_tramp_free_locked(e->relo_buf);
++			kfree(e);
++			return KPM_HOOK_BAD_ADDRESS;
++		}
++	}
++
++	err = kpm_build_relo_tramp(func, patch_cnt, e->orig_insns, e->relo_buf);
++	if (err) {
++		kpm_tramp_free_locked(e->relo_buf);
++		kfree(e);
++		return err;
++	}
++
++	if (backup)
++		*backup = e->relo_buf;
++
++	err = kpm_patch_bytes_atomic(func, patch_insns,
++				     (size_t)patch_cnt * sizeof(u32), true);
++	if (err) {
++		kpm_tramp_free_locked(e->relo_buf);
++		kfree(e);
++		return KPM_HOOK_BAD_ADDRESS;
++	}
++
++	list_add(&e->list, &kpm_inline_list);
++	return KPM_HOOK_NO_ERR;
++}
++
++static void kpm_unhook_inline_locked(void *func)
++{
++	struct kpm_inline_entry *e;
++
++	e = kpm_find_inline_locked(func);
++	if (!e)
++		return;
++
++	kpm_patch_bytes_atomic(e->func, e->orig_insns,
++			       (size_t)e->patch_cnt * sizeof(u32), true);
++	list_del(&e->list);
++	synchronize_rcu();
++	kpm_tramp_free_locked(e->relo_buf);
++	kfree(e);
++}
++
++kpm_hook_err_t kpm_hook_inline(void *func, void *replace, void **backup)
++{
++	kpm_hook_err_t err;
++
++	mutex_lock(&kpm_hook_lock);
++	err = kpm_hook_inline_locked(func, replace, backup);
++	mutex_unlock(&kpm_hook_lock);
++	return err;
++}
++
++void kpm_unhook_inline(void *func)
++{
++	mutex_lock(&kpm_hook_lock);
++	kpm_unhook_inline_locked(func);
++	mutex_unlock(&kpm_hook_lock);
++}
++
++/* Raw hook_t compatibility helpers */
++kpm_hook_err_t kpm_hook_prepare(struct kpm_raw_hook *h)
++{
++	int i;
++
++	if (!h || !h->func_addr || !h->replace_addr)
++		return KPM_HOOK_INPUT_NULL;
++
++	if (kpm_in_b26_range(h->func_addr, h->replace_addr))
++		h->tramp_insts_num = kpm_branch_relative(h->tramp_insts,
++							 h->func_addr,
++							 h->replace_addr);
++	else
++		h->tramp_insts_num = kpm_branch_absolute(h->tramp_insts,
++							 h->replace_addr);
++
++	for (i = 0; i < h->tramp_insts_num; i++) {
++		if (probe_kernel_read(&h->origin_insts[i],
++				      (u32 *)(uintptr_t)h->func_addr + i,
++				      sizeof(u32)))
++			return KPM_HOOK_BAD_ADDRESS;
++	}
++
++	if (!h->relo_addr) {
++		mutex_lock(&kpm_hook_lock);
++		h->relo_addr = (u64)kpm_tramp_alloc_locked();
++		mutex_unlock(&kpm_hook_lock);
++		if (!h->relo_addr)
++			return KPM_HOOK_TRANSIT_NO_MEM;
++	}
++
++	h->origin_addr = h->func_addr;
++	return kpm_build_relo_tramp((void *)(uintptr_t)h->func_addr,
++				    h->tramp_insts_num, h->origin_insts,
++				    (void *)(uintptr_t)h->relo_addr);
++}
++
++void kpm_hook_install(struct kpm_raw_hook *h)
++{
++	if (!h || !h->func_addr || h->tramp_insts_num <= 0)
++		return;
++	kpm_patch_bytes_atomic((void *)(uintptr_t)h->func_addr,
++			       h->tramp_insts,
++			       (size_t)h->tramp_insts_num * sizeof(u32), true);
++}
++
++void kpm_hook_uninstall(struct kpm_raw_hook *h)
++{
++	if (!h || !h->func_addr || h->tramp_insts_num <= 0)
++		return;
++	kpm_patch_bytes_atomic((void *)(uintptr_t)h->func_addr,
++			       h->origin_insts,
++			       (size_t)h->tramp_insts_num * sizeof(u32), true);
++	synchronize_rcu();
++	if (h->relo_addr) {
++		mutex_lock(&kpm_hook_lock);
++		kpm_tramp_free_locked((void *)(uintptr_t)h->relo_addr);
++		mutex_unlock(&kpm_hook_lock);
++		h->relo_addr = 0;
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * Function Pointer Hooks (safe for .rodata & huge-page sys_call_table)
++ * -------------------------------------------------------------------------- */
++
++void kpm_fp_hook(uintptr_t fp_addr, void *replace, void **backup)
++{
++	void *orig = NULL;
++
++	if (!fp_addr || !replace)
++		return;
++	if (probe_kernel_read(&orig, (void *)fp_addr, sizeof(orig)))
++		return;
++	if (backup)
++		*backup = orig;
++
++	kpm_patch_bytes_atomic((void *)fp_addr, &replace, sizeof(replace), false);
++}
++
++void kpm_fp_unhook(uintptr_t fp_addr, void *backup)
++{
++	if (!fp_addr || !backup)
++		return;
++	kpm_patch_bytes_atomic((void *)fp_addr, &backup, sizeof(backup), false);
++}
++
++/* --------------------------------------------------------------------------
++ * Hook Chain Dispatcher & Wrap/Unwrap API
++ * -------------------------------------------------------------------------- */
++
++asmlinkage u64 __nocfi kpm_hook_chain_dispatch(struct kpm_hook_chain *chain,
++					       struct kpm_hook_fargs *fargs)
++{
++	struct kpm_hook_item snap[KPM_HOOK_CHAIN_MAX];
++	int count = 0;
++	int i;
++	void *origin_fn;
++	int argno;
++
++	/* ABI layout invariants verified at compile time */
++	BUILD_BUG_ON(offsetof(struct kpm_hook_chain, argno) != KPM_CHAIN_ARGNO_OFF);
++	BUILD_BUG_ON(offsetof(struct kpm_hook_fargs, chain) != 0x00);
++	BUILD_BUG_ON(offsetof(struct kpm_hook_fargs, skip_origin) != 0x08);
++	BUILD_BUG_ON(offsetof(struct kpm_hook_fargs, local) != 0x10);
++	BUILD_BUG_ON(offsetof(struct kpm_hook_fargs, ret) != 0x50);
++	BUILD_BUG_ON(offsetof(struct kpm_hook_fargs, args) != 0x58);
++
++	/* Snapshot active chain items under RCU so callbacks & origin can sleep */
++	rcu_read_lock();
++	origin_fn = READ_ONCE(chain->origin_fn);
++	argno = READ_ONCE(chain->argno);
++	for (i = 0; i < KPM_HOOK_CHAIN_MAX; i++) {
++		if (READ_ONCE(chain->items[i].active)) {
++			snap[count].before = READ_ONCE(chain->items[i].before);
++			snap[count].after = READ_ONCE(chain->items[i].after);
++			snap[count].udata = READ_ONCE(chain->items[i].udata);
++			snap[count].active = true;
++			count++;
++		}
++	}
++	rcu_read_unlock();
++
++	/* 1. Run before callbacks in registration order */
++	for (i = 0; i < count; i++) {
++		if (snap[i].before)
++			snap[i].before(fargs, snap[i].udata);
++	}
++
++	/* 2. Invoke original function unless skip_origin is set */
++	if (!fargs->skip_origin && origin_fn)
++		fargs->ret = kpm_call_origin_12(origin_fn, fargs->args, argno);
++
++	/* 3. Run after callbacks in reverse order (matching KernelPatch) */
++	for (i = count - 1; i >= 0; i--) {
++		if (snap[i].after)
++			snap[i].after(fargs, snap[i].udata);
++	}
++
++	return fargs->ret;
++}
++
++static struct kpm_hook_chain *kpm_find_chain_locked(void *target, int is_fp)
++{
++	struct kpm_hook_chain *c;
++
++	list_for_each_entry(c, &kpm_chain_list, list) {
++		if (c->target == target && c->is_fp == is_fp)
++			return c;
++	}
++	return NULL;
++}
++
++static int kpm_chain_active_count(struct kpm_hook_chain *chain)
++{
++	int i, n = 0;
++
++	for (i = 0; i < KPM_HOOK_CHAIN_MAX; i++) {
++		if (chain->items[i].active)
++			n++;
++	}
++	return n;
++}
++
++kpm_hook_err_t kpm_hook_chain_add(struct kpm_hook_chain *chain, void *before,
++				  void *after, void *udata)
++{
++	int i;
++
++	if (!chain)
++		return KPM_HOOK_INPUT_NULL;
++
++	for (i = 0; i < KPM_HOOK_CHAIN_MAX; i++) {
++		if (!chain->items[i].active) {
++			WRITE_ONCE(chain->items[i].before, (kpm_chain_cb_t)before);
++			WRITE_ONCE(chain->items[i].after, (kpm_chain_cb_t)after);
++			WRITE_ONCE(chain->items[i].udata, udata);
++			smp_wmb();
++			WRITE_ONCE(chain->items[i].active, true);
++			return KPM_HOOK_NO_ERR;
++		}
++	}
++	return KPM_HOOK_CHAIN_FULL;
++}
++
++void kpm_hook_chain_remove(struct kpm_hook_chain *chain, void *before,
++			   void *after)
++{
++	int i;
++
++	if (!chain)
++		return;
++
++	for (i = 0; i < KPM_HOOK_CHAIN_MAX; i++) {
++		if (chain->items[i].active &&
++		    chain->items[i].before == (kpm_chain_cb_t)before &&
++		    chain->items[i].after == (kpm_chain_cb_t)after) {
++			WRITE_ONCE(chain->items[i].active, false);
++			smp_wmb();
++			WRITE_ONCE(chain->items[i].before, NULL);
++			WRITE_ONCE(chain->items[i].after, NULL);
++			WRITE_ONCE(chain->items[i].udata, NULL);
++			break;
++		}
++	}
++}
++
++static kpm_hook_err_t kpm_wrap_common(void *target, int is_fp, int32_t argno,
++				      void *before, void *after, void *udata)
++{
++	struct kpm_hook_chain *chain;
++	kpm_hook_err_t err;
++
++	if (!target)
++		return KPM_HOOK_INPUT_NULL;
++	if (argno < 0 || argno > KPM_HOOK_MAX_ARGS)
++		return KPM_HOOK_BAD_ARGNO;
++
++	mutex_lock(&kpm_hook_lock);
++
++	chain = kpm_find_chain_locked(target, is_fp);
++	if (chain) {
++		if (argno > chain->argno)
++			WRITE_ONCE(chain->argno, argno);
++		err = kpm_hook_chain_add(chain, before, after, udata);
++		mutex_unlock(&kpm_hook_lock);
++		return err;
++	}
++
++	chain = kzalloc(sizeof(*chain), GFP_KERNEL);
++	if (!chain) {
++		mutex_unlock(&kpm_hook_lock);
++		return KPM_HOOK_NO_MEM;
++	}
++
++	chain->argno = argno;
++	chain->is_fp = is_fp;
++	chain->target = target;
++	chain->stub_addr = kpm_tramp_alloc_locked();
++	if (!chain->stub_addr) {
++		kfree(chain);
++		mutex_unlock(&kpm_hook_lock);
++		return KPM_HOOK_TRANSIT_NO_MEM;
++	}
++
++	err = kpm_build_chain_stub(chain->stub_addr, chain);
++	if (err) {
++		kpm_tramp_free_locked(chain->stub_addr);
++		kfree(chain);
++		mutex_unlock(&kpm_hook_lock);
++		return KPM_HOOK_BAD_ADDRESS;
++	}
++
++	kpm_hook_chain_add(chain, before, after, udata);
++
++	if (is_fp) {
++		void *orig = NULL;
++
++		if (probe_kernel_read(&orig, target, sizeof(orig))) {
++			kpm_tramp_free_locked(chain->stub_addr);
++			kfree(chain);
++			mutex_unlock(&kpm_hook_lock);
++			return KPM_HOOK_BAD_ADDRESS;
++		}
++		chain->origin_fn = orig;
++		err = kpm_patch_bytes_atomic(target, &chain->stub_addr,
++					     sizeof(chain->stub_addr), false);
++		if (err) {
++			kpm_tramp_free_locked(chain->stub_addr);
++			kfree(chain);
++			mutex_unlock(&kpm_hook_lock);
++			return KPM_HOOK_BAD_ADDRESS;
++		}
++	} else {
++		err = kpm_hook_inline_locked(target, chain->stub_addr,
++					     &chain->origin_fn);
++		if (err) {
++			kpm_tramp_free_locked(chain->stub_addr);
++			kfree(chain);
++			mutex_unlock(&kpm_hook_lock);
++			return err;
++		}
++	}
++
++	list_add(&chain->list, &kpm_chain_list);
++	mutex_unlock(&kpm_hook_lock);
++	return KPM_HOOK_NO_ERR;
++}
++
++static void kpm_unwrap_common(void *target, int is_fp, void *before,
++			      void *after, int remove)
++{
++	struct kpm_hook_chain *chain;
++
++	if (!target)
++		return;
++
++	mutex_lock(&kpm_hook_lock);
++	chain = kpm_find_chain_locked(target, is_fp);
++	if (!chain) {
++		mutex_unlock(&kpm_hook_lock);
++		return;
++	}
++
++	kpm_hook_chain_remove(chain, before, after);
++	synchronize_rcu();
++
++	if (remove && kpm_chain_active_count(chain) == 0) {
++		if (is_fp) {
++			kpm_patch_bytes_atomic(chain->target, &chain->origin_fn,
++					       sizeof(chain->origin_fn), false);
++		} else {
++			kpm_unhook_inline_locked(chain->target);
++		}
++		list_del(&chain->list);
++		synchronize_rcu();
++		kpm_tramp_free_locked(chain->stub_addr);
++		kfree(chain);
++	}
++
++	mutex_unlock(&kpm_hook_lock);
++}
++
++kpm_hook_err_t kpm_hook_wrap(void *func, int32_t argno, void *before,
++			     void *after, void *udata)
++{
++	return kpm_wrap_common(func, 0, argno, before, after, udata);
++}
++
++void kpm_hook_unwrap_remove(void *func, void *before, void *after, int remove)
++{
++	kpm_unwrap_common(func, 0, before, after, remove);
++}
++
++void kpm_hook_unwrap(void *func, void *before, void *after)
++{
++	kpm_unwrap_common(func, 0, before, after, 1);
++}
++
++kpm_hook_err_t kpm_fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before,
++				void *after, void *udata)
++{
++	return kpm_wrap_common((void *)fp_addr, 1, argno, before, after, udata);
++}
++
++void kpm_fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
++{
++	kpm_unwrap_common((void *)fp_addr, 1, before, after, 1);
++}
++
++/* --------------------------------------------------------------------------
++ * Syscall Table Hooking (Linux 4.14: has_syscall_wrapper == 0)
++ * -------------------------------------------------------------------------- */
++
++static void **kpm_get_syscall_table(bool is_compat)
++{
++	static void **native_tbl;
++	static void **compat_tbl;
++
++	if (is_compat) {
++		if (!compat_tbl)
++			compat_tbl = (void **)find_kernel_symbol_exact("compat_sys_call_table");
++		return compat_tbl;
++	}
++	if (!native_tbl)
++		native_tbl = (void **)find_kernel_symbol_exact("sys_call_table");
++	return native_tbl;
++}
++
++static inline int kpm_max_syscalls(bool is_compat)
++{
++#ifdef CONFIG_COMPAT
++	if (is_compat)
++		return __NR_compat_syscalls;
++#endif
++	return __NR_syscalls;
++}
++
++uintptr_t kpm_syscalln_addr(int nr, bool is_compat)
++{
++	void **tbl = kpm_get_syscall_table(is_compat);
++	void *fn = NULL;
++
++	if (!tbl || nr < 0 || nr >= kpm_max_syscalls(is_compat))
++		return 0;
++	if (probe_kernel_read(&fn, &tbl[nr], sizeof(fn)))
++		return 0;
++	return (uintptr_t)fn;
++}
++
++kpm_hook_err_t kpm_fp_wrap_syscalln(int nr, int narg, bool is_compat,
++				    void *before, void *after, void *udata)
++{
++	void **tbl = kpm_get_syscall_table(is_compat);
++
++	if (!tbl || nr < 0 || nr >= kpm_max_syscalls(is_compat))
++		return KPM_HOOK_BAD_ADDRESS;
++
++	return kpm_fp_hook_wrap((uintptr_t)&tbl[nr], narg, before, after, udata);
++}
++
++void kpm_fp_unwrap_syscalln(int nr, bool is_compat, void *before, void *after)
++{
++	void **tbl = kpm_get_syscall_table(is_compat);
++
++	if (!tbl || nr < 0 || nr >= kpm_max_syscalls(is_compat))
++		return;
++
++	kpm_fp_hook_unwrap((uintptr_t)&tbl[nr], before, after);
++}
++
++kpm_hook_err_t kpm_inline_wrap_syscalln(int nr, int narg, bool is_compat,
++					void *before, void *after, void *udata)
++{
++	uintptr_t addr = kpm_syscalln_addr(nr, is_compat);
++
++	if (!addr)
++		return KPM_HOOK_BAD_ADDRESS;
++
++	return kpm_hook_wrap((void *)addr, narg, before, after, udata);
++}
++
++void kpm_inline_unwrap_syscalln(int nr, bool is_compat, void *before,
++				void *after)
++{
++	uintptr_t addr = kpm_syscalln_addr(nr, is_compat);
++
++	if (!addr)
++		return;
++
++	kpm_hook_unwrap((void *)addr, before, after);
++}
++
++kpm_hook_err_t kpm_hook_syscalln(int nr, int narg, void *before, void *after,
++				 void *udata)
++{
++	return kpm_fp_wrap_syscalln(nr, narg, false, before, after, udata);
++}
++
++void kpm_unhook_syscalln(int nr, void *before, void *after)
++{
++	kpm_fp_unwrap_syscalln(nr, false, before, after);
++}
++
++kpm_hook_err_t kpm_hook_compat_syscalln(int nr, int narg, void *before,
++					void *after, void *udata)
++{
++	return kpm_fp_wrap_syscalln(nr, narg, true, before, after, udata);
++}
++
++void kpm_unhook_compat_syscalln(int nr, void *before, void *after)
++{
++	kpm_fp_unwrap_syscalln(nr, true, before, after);
++}
++
++typedef long (*kpm_sysfn6_t)(long, long, long, long, long, long);
++
++long __nocfi kpm_raw_syscall6(long nr, long a0, long a1, long a2, long a3,
++			      long a4, long a5)
++{
++	uintptr_t addr = kpm_syscalln_addr((int)nr, false);
++
++	if (!addr)
++		return -ENOSYS;
++	return ((kpm_sysfn6_t)addr)(a0, a1, a2, a3, a4, a5);
++}
++
++long kpm_raw_syscall0(long nr)
++{
++	return kpm_raw_syscall6(nr, 0, 0, 0, 0, 0, 0);
++}
++
++long kpm_raw_syscall1(long nr, long a0)
++{
++	return kpm_raw_syscall6(nr, a0, 0, 0, 0, 0, 0);
++}
++
++long kpm_raw_syscall2(long nr, long a0, long a1)
++{
++	return kpm_raw_syscall6(nr, a0, a1, 0, 0, 0, 0);
++}
++
++long kpm_raw_syscall3(long nr, long a0, long a1, long a2)
++{
++	return kpm_raw_syscall6(nr, a0, a1, a2, 0, 0, 0);
++}
++
++long kpm_raw_syscall4(long nr, long a0, long a1, long a2, long a3)
++{
++	return kpm_raw_syscall6(nr, a0, a1, a2, a3, 0, 0);
++}
++
++long kpm_raw_syscall5(long nr, long a0, long a1, long a2, long a3, long a4)
++{
++	return kpm_raw_syscall6(nr, a0, a1, a2, a3, a4, 0);
++}
+diff --git a/kernel/extension/kpm/kpm_internal.h b/kernel/extension/kpm/kpm_internal.h
+new file mode 100644
+index 00000000..c0d63913
+--- /dev/null
++++ b/kernel/extension/kpm/kpm_internal.h
+@@ -0,0 +1,190 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_KPM_INTERNAL_H
++#define __KSU_KPM_INTERNAL_H
++
++/*
++ * Native Linux 4.14 ARM64 KPM (Kernel Patch Module) Runtime.
++ *
++ * Implements the KernelPatch v0.14.0 + SukiSU KPM ABI natively in-kernel
++ * without requiring kpimg/kptools boot.img patching or exposing APatch
++ * supercalls.
++ */
++
++/* Assembly-visible offset into struct kpm_hook_chain */
++#define KPM_CHAIN_ARGNO_OFF 0
++
++#ifndef __ASSEMBLY__
++
++#include <linux/types.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/rcupdate.h>
++#include <linux/stddef.h>
++
++/* KernelPatch v0.14.0 compatibility version constants */
++#define KPM_KP_VERSION_MAJOR 0
++#define KPM_KP_VERSION_MINOR 14
++#define KPM_KP_VERSION_PATCH 0
++#define KPM_KP_VERSION_CODE \
++	((KPM_KP_VERSION_MAJOR << 16) | (KPM_KP_VERSION_MINOR << 8) | KPM_KP_VERSION_PATCH)
++#define KPM_KP_VERSION_STR "0.14.0"
++
++/* Hook error codes (negative for both != 0 and < 0 compatibility) */
++typedef int32_t kpm_hook_err_t;
++#define KPM_HOOK_NO_ERR          0
++#define KPM_HOOK_BAD_ADDRESS    -4095
++#define KPM_HOOK_DUPLICATED     -4094
++#define KPM_HOOK_NO_MEM         -4093
++#define KPM_HOOK_BAD_RELO       -4092
++#define KPM_HOOK_TRANSIT_NO_MEM -4091
++#define KPM_HOOK_CHAIN_FULL     -4090
++#define KPM_HOOK_INPUT_NULL     -4089
++#define KPM_HOOK_BAD_ARGNO      -4088
++#define KPM_HOOK_NOT_HOOK       -4087
++
++#define KPM_HOOK_MAX_ARGS       12
++#define KPM_HOOK_CHAIN_MAX      16
++
++/*
++ * Exact binary layout matching KernelPatch v0.14.0 hook_local_t and
++ * hook_fargs0_t..hook_fargs12_t:
++ *   +0x00: void *chain
++ *   +0x08: int32_t skip_origin (+ 4-byte pad)
++ *   +0x10: hook_local_t local (8 x u64 = 64 bytes -> 0x10..0x4f)
++ *   +0x50: u64 ret
++ *   +0x58: u64 args[12] (arg0..arg11)
++ */
++struct kpm_hook_local {
++	union {
++		struct {
++			u64 data0;
++			u64 data1;
++			u64 data2;
++			u64 data3;
++			u64 data4;
++			u64 data5;
++			u64 data6;
++			u64 data7;
++		};
++		u64 data[8];
++	};
++};
++
++struct kpm_hook_fargs {
++	void *chain;
++	int32_t skip_origin;
++	int32_t _pad;
++	struct kpm_hook_local local;
++	u64 ret;
++	u64 args[KPM_HOOK_MAX_ARGS];
++};
++
++typedef void (*kpm_chain_cb_t)(void *fargs, void *udata);
++
++struct kpm_hook_item {
++	kpm_chain_cb_t before;
++	kpm_chain_cb_t after;
++	void *udata;
++	bool active;
++};
++
++struct kpm_hook_chain {
++	/* Offset 0 MUST remain argno (read by kpm_transit.S) */
++	int32_t argno;
++	int32_t is_fp;
++	void *target;          /* func addr (inline) or &fp (fp_hook) */
++	void *origin_fn;       /* callable original (trampoline or saved fp) */
++	void *stub_addr;       /* 32-byte RX trampoline calling kpm_transit_entry */
++	struct kpm_hook_item items[KPM_HOOK_CHAIN_MAX];
++	struct list_head list;
++	struct rcu_head rcu;
++};
++
++/* KernelPatch raw hook_t layout for hook_prepare/install/uninstall */
++struct kpm_raw_hook {
++	u64 func_addr;
++	u64 origin_addr;
++	u64 replace_addr;
++	u64 relo_addr;
++	int32_t tramp_insts_num;
++	int32_t relo_insts_num;
++	u32 origin_insts[4];
++	u32 tramp_insts[4];
++	u32 relo_insts[32];
++};
++
++/* Assembly helpers in kpm_transit.S */
++extern void kpm_transit_entry(void);
++extern u64 kpm_call_origin_12(void *fn, const u64 *args, int argno);
++
++/* C dispatcher called by kpm_transit.S */
++asmlinkage u64 kpm_hook_chain_dispatch(struct kpm_hook_chain *chain,
++				       struct kpm_hook_fargs *fargs);
++
++/* Hook engine API (kpm_hook.c) */
++kpm_hook_err_t kpm_hook_inline(void *func, void *replace, void **backup);
++void kpm_unhook_inline(void *func);
++kpm_hook_err_t kpm_hook_prepare(struct kpm_raw_hook *h);
++void kpm_hook_install(struct kpm_raw_hook *h);
++void kpm_hook_uninstall(struct kpm_raw_hook *h);
++kpm_hook_err_t kpm_hook_wrap(void *func, int32_t argno, void *before,
++			     void *after, void *udata);
++void kpm_hook_unwrap_remove(void *func, void *before, void *after, int remove);
++void kpm_hook_unwrap(void *func, void *before, void *after);
++kpm_hook_err_t kpm_hook_chain_add(struct kpm_hook_chain *chain, void *before,
++				  void *after, void *udata);
++void kpm_hook_chain_remove(struct kpm_hook_chain *chain, void *before,
++			   void *after);
++
++void kpm_fp_hook(uintptr_t fp_addr, void *replace, void **backup);
++void kpm_fp_unhook(uintptr_t fp_addr, void *backup);
++kpm_hook_err_t kpm_fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before,
++				void *after, void *udata);
++void kpm_fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after);
++
++int kpm_hotpatch(void *addr, u32 insn);
++int kpm_hotpatch_nosync(void *addr, u32 insn);
++int kpm_branch_relative(u32 *buf, u64 src_addr, u64 dst_addr);
++int kpm_branch_absolute(u32 *buf, u64 addr);
++int kpm_ret_absolute(u32 *buf, u64 addr);
++
++uintptr_t kpm_syscalln_addr(int nr, bool is_compat);
++kpm_hook_err_t kpm_fp_wrap_syscalln(int nr, int narg, bool is_compat,
++				    void *before, void *after, void *udata);
++void kpm_fp_unwrap_syscalln(int nr, bool is_compat, void *before, void *after);
++kpm_hook_err_t kpm_inline_wrap_syscalln(int nr, int narg, bool is_compat,
++					void *before, void *after, void *udata);
++void kpm_inline_unwrap_syscalln(int nr, bool is_compat, void *before,
++				void *after);
++kpm_hook_err_t kpm_hook_syscalln(int nr, int narg, void *before, void *after,
++				 void *udata);
++void kpm_unhook_syscalln(int nr, void *before, void *after);
++kpm_hook_err_t kpm_hook_compat_syscalln(int nr, int narg, void *before,
++					void *after, void *udata);
++void kpm_unhook_compat_syscalln(int nr, void *before, void *after);
++
++long kpm_raw_syscall0(long nr);
++long kpm_raw_syscall1(long nr, long a0);
++long kpm_raw_syscall2(long nr, long a0, long a1);
++long kpm_raw_syscall3(long nr, long a0, long a1, long a2);
++long kpm_raw_syscall4(long nr, long a0, long a1, long a2, long a3);
++long kpm_raw_syscall5(long nr, long a0, long a1, long a2, long a3, long a4);
++long kpm_raw_syscall6(long nr, long a0, long a1, long a2, long a3, long a4,
++		      long a5);
++
++/* KernelPatch v0.14.0 compatibility symbol layer (kp_compat.c) */
++void kp_compat_init(void);
++unsigned long kp_compat_lookup_symbol(const char *name);
++unsigned long kp_compat_lookup_by_suffix(const char *name);
++
++/* ELF64 KPM loader & runtime bridge (kpm_loader.c) */
++long kpm_runtime_dispatch(unsigned long op, unsigned long a1, unsigned long a2,
++			  unsigned long a3, unsigned long a4);
++long kpm_runtime_control1(const char *name, void *a1, void *a2, void *a3);
++
++/* Memory patching helper safe across .text, .rodata (huge pages), and modules */
++int kpm_patch_bytes_atomic(void *dst, const void *src, size_t len,
++			   bool flush_icache);
++
++#endif /* !__ASSEMBLY__ */
++#endif /* __KSU_KPM_INTERNAL_H */
+diff --git a/kernel/extension/kpm/kpm_loader.c b/kernel/extension/kpm/kpm_loader.c
+new file mode 100644
+index 00000000..4738eeff
+--- /dev/null
++++ b/kernel/extension/kpm/kpm_loader.c
+@@ -0,0 +1,1249 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Native Linux 4.14 ARM64 ELF64 KPM (Kernel Patch Module) Loader & Runtime.
++ *
++ * Loads standard KernelPatch / SukiSU .kpm relocatable ELF64 AArch64 objects
++ * directly inside the kernel with:
++ *   - Strict bounds validation of ELF headers, section headers, and symtab
++ *   - 3-region page-aligned layout (RX / RO / RW) under CONFIG_STRICT_MODULE_RWX
++ *   - Automatic PLT veneers for out-of-range CALL26/JUMP26 (KASLR / vmalloc)
++ *   - Complete AArch64 SHT_RELA relocation support + SHN_COMMON + GOT fallback
++ *   - Dual-style symbol linking (KP SDK DATA pointers + direct CALL26 functions)
++ *   - Full SUKISU_KPM_* runtime dispatch (PROBE, LOAD, LOAD_EVENT, UNLOAD,
++ *     NUM, LIST, INFO, CONTROL, VERSION)
++ */
++
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/string.h>
++#include <linux/fs.h>
++#include <linux/file.h>
++#include <linux/elf.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/rcupdate.h>
++#include <linux/moduleloader.h>
++#include <linux/set_memory.h>
++#include <linux/uaccess.h>
++#include <linux/errno.h>
++#include <asm/cacheflush.h>
++#include <asm/elf.h>
++#include <asm/insn.h>
++
++#include "compat/kernel_compat.h"
++#include "infra/symbol_resolver.h"
++#include "uapi/extension.h"
++#include "bridge.h"
++#include "compact.h"
++#include "kpm_internal.h"
++
++#define KPM_MAX_FILE_SIZE    (16UL * 1024 * 1024)
++#define KPM_MAX_SECTIONS     4096
++#define KPM_PLT_ENTRY_SIZE   16
++#define KPM_GOT_ENTRY_SIZE   8
++
++#ifndef R_AARCH64_ADR_GOT_PAGE
++#define R_AARCH64_ADR_GOT_PAGE    311
++#endif
++#ifndef R_AARCH64_LD64_GOT_LO12_NC
++#define R_AARCH64_LD64_GOT_LO12_NC 312
++#endif
++
++typedef long (*kpm_init_fn_t)(const char *args, const char *event, void *reserved);
++typedef long (*kpm_exit_fn_t)(void *reserved);
++typedef long (*kpm_ctl0_fn_t)(const char *args, char __user *out_msg, int outlen);
++typedef long (*kpm_ctl1_fn_t)(void *a1, void *a2, void *a3);
++
++struct kpm_module {
++	struct list_head list;
++	char name[64];
++	char version[64];
++	char license[64];
++	char author[64];
++	char description[256];
++	char args[256];
++
++	void *mem;
++	size_t total_size;
++	size_t rx_size;
++	size_t ro_size;
++	size_t rw_size;
++
++	kpm_init_fn_t init_fn;
++	kpm_exit_fn_t exit_fn;
++	kpm_ctl0_fn_t ctl0_fn;
++	kpm_ctl1_fn_t ctl1_fn;
++};
++
++static DEFINE_MUTEX(kpm_mod_lock);
++static LIST_HEAD(kpm_mod_list);
++
++/* --------------------------------------------------------------------------
++ * File reader helper
++ * -------------------------------------------------------------------------- */
++
++static int kpm_read_file(const char *path, void **out_buf, size_t *out_size)
++{
++	struct file *fp;
++	struct inode *inode;
++	loff_t i_size;
++	loff_t pos = 0;
++	u8 *buf;
++	ssize_t n;
++
++	if (!path || !path[0])
++		return -EINVAL;
++
++	fp = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(fp))
++		return PTR_ERR(fp);
++
++	inode = file_inode(fp);
++	if (!S_ISREG(inode->i_mode)) {
++		filp_close(fp, NULL);
++		return -EINVAL;
++	}
++
++	i_size = i_size_read(inode);
++	if (i_size < (loff_t)sizeof(Elf64_Ehdr) || i_size > (loff_t)KPM_MAX_FILE_SIZE) {
++		filp_close(fp, NULL);
++		return -ENOEXEC;
++	}
++
++	buf = vmalloc((size_t)i_size);
++	if (!buf) {
++		filp_close(fp, NULL);
++		return -ENOMEM;
++	}
++
++	while (pos < i_size) {
++		n = ksu_kernel_read_compat(fp, buf + pos, (size_t)(i_size - pos), &pos);
++		if (n < 0) {
++			vfree(buf);
++			filp_close(fp, NULL);
++			return (int)n;
++		}
++		if (n == 0)
++			break;
++	}
++
++	filp_close(fp, NULL);
++	if (pos != i_size) {
++		vfree(buf);
++		return -EIO;
++	}
++
++	*out_buf = buf;
++	*out_size = (size_t)i_size;
++	return 0;
++}
++
++/* --------------------------------------------------------------------------
++ * .kpm.info key=value parser
++ * -------------------------------------------------------------------------- */
++
++static void kpm_parse_info(struct kpm_module *mod, const char *data, size_t size)
++{
++	size_t pos = 0;
++
++	while (pos < size) {
++		size_t start, len;
++		const char *eq;
++		char key[32];
++		size_t klen;
++
++		while (pos < size && data[pos] == '\0')
++			pos++;
++		if (pos >= size)
++			break;
++
++		start = pos;
++		while (pos < size && data[pos] != '\0')
++			pos++;
++		len = pos - start;
++
++		eq = memchr(data + start, '=', len);
++		if (!eq)
++			continue;
++
++		klen = (size_t)(eq - (data + start));
++		if (klen == 0 || klen >= sizeof(key))
++			continue;
++
++		memcpy(key, data + start, klen);
++		key[klen] = '\0';
++
++		{
++			const char *val = eq + 1;
++			size_t vlen = len - klen - 1;
++			char *dst = NULL;
++			size_t dst_sz = 0;
++
++			if (strcmp(key, "name") == 0) {
++				dst = mod->name;
++				dst_sz = sizeof(mod->name);
++			} else if (strcmp(key, "version") == 0) {
++				dst = mod->version;
++				dst_sz = sizeof(mod->version);
++			} else if (strcmp(key, "license") == 0) {
++				dst = mod->license;
++				dst_sz = sizeof(mod->license);
++			} else if (strcmp(key, "author") == 0) {
++				dst = mod->author;
++				dst_sz = sizeof(mod->author);
++			} else if (strcmp(key, "description") == 0) {
++				dst = mod->description;
++				dst_sz = sizeof(mod->description);
++			}
++
++			if (dst && dst_sz > 1) {
++				size_t cp = min_t(size_t, vlen, dst_sz - 1);
++
++				memcpy(dst, val, cp);
++				dst[cp] = '\0';
++			}
++		}
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * AArch64 Relocation Engine + PLT/GOT Emission
++ * -------------------------------------------------------------------------- */
++
++enum kpm_reloc_op {
++	KPM_RELOC_NONE,
++	KPM_RELOC_ABS,
++	KPM_RELOC_PREL,
++	KPM_RELOC_PAGE,
++};
++
++struct kpm_plt_state {
++	u8 *base;
++	u32 used;
++	u32 max;
++};
++
++struct kpm_got_state {
++	u64 *base;
++	u32 used;
++	u32 max;
++};
++
++static u64 kpm_do_reloc(enum kpm_reloc_op op, void *place, u64 val)
++{
++	switch (op) {
++	case KPM_RELOC_ABS:
++		return val;
++	case KPM_RELOC_PREL:
++		return val - (u64)place;
++	case KPM_RELOC_PAGE:
++		return (val & ~0xFFFULL) - ((u64)place & ~0xFFFULL);
++	case KPM_RELOC_NONE:
++	default:
++		return 0;
++	}
++}
++
++static int kpm_reloc_data(enum kpm_reloc_op op, void *place, u64 val, int bits)
++{
++	s64 sval = (s64)kpm_do_reloc(op, place, val);
++
++	switch (bits) {
++	case 16:
++		*(s16 *)place = (s16)sval;
++		if (sval < S16_MIN || sval > U16_MAX)
++			return -ERANGE;
++		break;
++	case 32:
++		*(s32 *)place = (s32)sval;
++		if (sval < S32_MIN || sval > U32_MAX)
++			return -ERANGE;
++		break;
++	case 64:
++		*(s64 *)place = sval;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static int kpm_reloc_movw(enum kpm_reloc_op op, __le32 *place, u64 val,
++			  int lsb, bool is_signed)
++{
++	u64 imm;
++	s64 sval = (s64)kpm_do_reloc(op, place, val);
++	u32 insn = le32_to_cpu(*place);
++
++	imm = (u64)sval >> lsb;
++	if (is_signed) {
++		insn &= ~(3U << 29);
++		if (sval >= 0) {
++			insn |= (2U << 29); /* MOVZ */
++		} else {
++			imm = ~imm;         /* MOVN */
++		}
++	}
++
++	insn = aarch64_insn_encode_immediate(AARCH64_INSN_IMM_16, insn, imm);
++	*place = cpu_to_le32(insn);
++
++	if (imm > U16_MAX)
++		return -ERANGE;
++	return 0;
++}
++
++static int kpm_reloc_imm(enum kpm_reloc_op op, __le32 *place, u64 val,
++			 int lsb, int len, enum aarch64_insn_imm_type imm_type)
++{
++	u64 imm, imm_mask;
++	s64 sval;
++	u32 insn = le32_to_cpu(*place);
++
++	sval = (s64)kpm_do_reloc(op, place, val);
++	sval >>= lsb;
++
++	imm_mask = (BIT_ULL(lsb + len) - 1) >> lsb;
++	imm = (u64)sval & imm_mask;
++
++	insn = aarch64_insn_encode_immediate(imm_type, insn, imm);
++	*place = cpu_to_le32(insn);
++
++	sval = (s64)((u64)sval & ~(imm_mask >> 1)) >> (len - 1);
++	if ((u64)(sval + 1) >= 2)
++		return -ERANGE;
++
++	return 0;
++}
++
++static u64 kpm_emit_plt(struct kpm_plt_state *plt, u64 target)
++{
++	u32 i;
++	u32 *slot;
++
++	for (i = 0; i < plt->used; i++) {
++		u32 *e = (u32 *)(plt->base + (size_t)i * KPM_PLT_ENTRY_SIZE);
++		u64 existing = ((u64)e[3] << 32) | (u64)e[2];
++
++		if (existing == target)
++			return (u64)e;
++	}
++
++	if (plt->used >= plt->max)
++		return 0;
++
++	slot = (u32 *)(plt->base + (size_t)plt->used * KPM_PLT_ENTRY_SIZE);
++	plt->used++;
++	/* ldr x16, #8; br x16; .quad target */
++	kpm_branch_absolute(slot, target);
++	return (u64)slot;
++}
++
++static u64 kpm_emit_got(struct kpm_got_state *got, u64 target)
++{
++	u32 i;
++
++	for (i = 0; i < got->used; i++) {
++		if (got->base[i] == target)
++			return (u64)&got->base[i];
++	}
++	if (got->used >= got->max)
++		return 0;
++
++	got->base[got->used] = target;
++	return (u64)&got->base[got->used++];
++}
++
++/*
++ * Dual-style symbol helper: KP SDK declares printk / kallsyms_lookup_name /
++ * kallsyms_on_each_symbol as DATA function pointers, whereas plain C modules
++ * may invoke them via direct BL (R_AARCH64_CALL26 / JUMP26). If a CALL26/JUMP26
++ * targets one of these pointer wrappers, dereference to the actual function.
++ */
++static bool kpm_is_dual_ptr_sym(const char *name)
++{
++	if (!name)
++		return false;
++	return strcmp(name, "printk") == 0 ||
++	       strcmp(name, "kallsyms_lookup_name") == 0 ||
++	       strcmp(name, "kallsyms_on_each_symbol") == 0;
++}
++
++static int kpm_apply_rela_section(const Elf64_Shdr *sechdrs,
++				  const Elf64_Shdr *relsec,
++				  const Elf64_Sym *syms,
++				  u32 num_syms,
++				  const char *strtab,
++				  size_t strtab_sz,
++				  const u64 *sym_addrs,
++				  const u64 *sec_addrs,
++				  struct kpm_plt_state *plt,
++				  struct kpm_got_state *got,
++				  const char *mod_name)
++{
++	u32 target_sec = relsec->sh_info;
++	const Elf64_Rela *relas;
++	size_t count, i;
++	u64 target_base;
++	size_t target_size;
++
++	if (!sec_addrs[target_sec])
++		return 0;
++
++	target_base = sec_addrs[target_sec];
++	target_size = (size_t)sechdrs[target_sec].sh_size;
++	relas = (const Elf64_Rela *)relsec->sh_addr;
++	count = (size_t)(relsec->sh_size / sizeof(Elf64_Rela));
++
++	for (i = 0; i < count; i++) {
++		u32 sym_idx = ELF64_R_SYM(relas[i].r_info);
++		u32 rtype = ELF64_R_TYPE(relas[i].r_info);
++		u64 off = relas[i].r_offset;
++		void *loc;
++		u64 val;
++		int ovf = 0;
++		bool check_ovf = true;
++		const char *sym_name = NULL;
++
++		if (sym_idx >= num_syms)
++			return -ENOEXEC;
++		if (off + 4 > target_size)
++			return -ENOEXEC;
++
++		loc = (void *)(uintptr_t)(target_base + off);
++		val = sym_addrs[sym_idx] + (u64)relas[i].r_addend;
++
++		if (syms[sym_idx].st_name < strtab_sz)
++			sym_name = strtab + syms[sym_idx].st_name;
++
++		switch (rtype) {
++		case R_ARM_NONE:
++		case R_AARCH64_NONE:
++			ovf = 0;
++			break;
++
++		case R_AARCH64_ABS64:
++			if (off + 8 > target_size)
++				return -ENOEXEC;
++			check_ovf = false;
++			ovf = kpm_reloc_data(KPM_RELOC_ABS, loc, val, 64);
++			break;
++		case R_AARCH64_ABS32:
++			ovf = kpm_reloc_data(KPM_RELOC_ABS, loc, val, 32);
++			break;
++		case R_AARCH64_ABS16:
++			ovf = kpm_reloc_data(KPM_RELOC_ABS, loc, val, 16);
++			break;
++		case R_AARCH64_PREL64:
++			if (off + 8 > target_size)
++				return -ENOEXEC;
++			check_ovf = false;
++			ovf = kpm_reloc_data(KPM_RELOC_PREL, loc, val, 64);
++			break;
++		case R_AARCH64_PREL32:
++			ovf = kpm_reloc_data(KPM_RELOC_PREL, loc, val, 32);
++			break;
++		case R_AARCH64_PREL16:
++			ovf = kpm_reloc_data(KPM_RELOC_PREL, loc, val, 16);
++			break;
++
++		case R_AARCH64_MOVW_UABS_G0_NC:
++			check_ovf = false;
++			fallthrough;
++		case R_AARCH64_MOVW_UABS_G0:
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 0, false);
++			break;
++		case R_AARCH64_MOVW_UABS_G1_NC:
++			check_ovf = false;
++			fallthrough;
++		case R_AARCH64_MOVW_UABS_G1:
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 16, false);
++			break;
++		case R_AARCH64_MOVW_UABS_G2_NC:
++			check_ovf = false;
++			fallthrough;
++		case R_AARCH64_MOVW_UABS_G2:
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 32, false);
++			break;
++		case R_AARCH64_MOVW_UABS_G3:
++			check_ovf = false;
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 48, false);
++			break;
++
++		case R_AARCH64_MOVW_SABS_G0:
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 0, true);
++			break;
++		case R_AARCH64_MOVW_SABS_G1:
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 16, true);
++			break;
++		case R_AARCH64_MOVW_SABS_G2:
++			ovf = kpm_reloc_movw(KPM_RELOC_ABS, loc, val, 32, true);
++			break;
++
++		case R_AARCH64_MOVW_PREL_G0_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 0, false);
++			break;
++		case R_AARCH64_MOVW_PREL_G0:
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 0, true);
++			break;
++		case R_AARCH64_MOVW_PREL_G1_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 16, false);
++			break;
++		case R_AARCH64_MOVW_PREL_G1:
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 16, true);
++			break;
++		case R_AARCH64_MOVW_PREL_G2_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 32, false);
++			break;
++		case R_AARCH64_MOVW_PREL_G2:
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 32, true);
++			break;
++		case R_AARCH64_MOVW_PREL_G3:
++			check_ovf = false;
++			ovf = kpm_reloc_movw(KPM_RELOC_PREL, loc, val, 48, true);
++			break;
++
++		case R_AARCH64_LD_PREL_LO19:
++			ovf = kpm_reloc_imm(KPM_RELOC_PREL, loc, val, 2, 19,
++					    AARCH64_INSN_IMM_19);
++			break;
++		case R_AARCH64_ADR_PREL_LO21:
++			ovf = kpm_reloc_imm(KPM_RELOC_PREL, loc, val, 0, 21,
++					    AARCH64_INSN_IMM_ADR);
++			break;
++		case R_AARCH64_ADR_PREL_PG_HI21_NC:
++			check_ovf = false;
++			fallthrough;
++		case R_AARCH64_ADR_PREL_PG_HI21:
++			ovf = kpm_reloc_imm(KPM_RELOC_PAGE, loc, val, 12, 21,
++					    AARCH64_INSN_IMM_ADR);
++			break;
++		case R_AARCH64_ADD_ABS_LO12_NC:
++		case R_AARCH64_LDST8_ABS_LO12_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_imm(KPM_RELOC_ABS, loc, val, 0, 12,
++					    AARCH64_INSN_IMM_12);
++			break;
++		case R_AARCH64_LDST16_ABS_LO12_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_imm(KPM_RELOC_ABS, loc, val, 1, 11,
++					    AARCH64_INSN_IMM_12);
++			break;
++		case R_AARCH64_LDST32_ABS_LO12_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_imm(KPM_RELOC_ABS, loc, val, 2, 10,
++					    AARCH64_INSN_IMM_12);
++			break;
++		case R_AARCH64_LDST64_ABS_LO12_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_imm(KPM_RELOC_ABS, loc, val, 3, 9,
++					    AARCH64_INSN_IMM_12);
++			break;
++		case R_AARCH64_LDST128_ABS_LO12_NC:
++			check_ovf = false;
++			ovf = kpm_reloc_imm(KPM_RELOC_ABS, loc, val, 4, 8,
++					    AARCH64_INSN_IMM_12);
++			break;
++		case R_AARCH64_TSTBR14:
++			ovf = kpm_reloc_imm(KPM_RELOC_PREL, loc, val, 2, 14,
++					    AARCH64_INSN_IMM_14);
++			break;
++		case R_AARCH64_CONDBR19:
++			ovf = kpm_reloc_imm(KPM_RELOC_PREL, loc, val, 2, 19,
++					    AARCH64_INSN_IMM_19);
++			break;
++
++		case R_AARCH64_ADR_GOT_PAGE: {
++			u64 slot = kpm_emit_got(got, val);
++
++			if (!slot)
++				return -ENOMEM;
++			ovf = kpm_reloc_imm(KPM_RELOC_PAGE, loc, slot, 12, 21,
++					    AARCH64_INSN_IMM_ADR);
++			break;
++		}
++		case R_AARCH64_LD64_GOT_LO12_NC: {
++			u64 slot = kpm_emit_got(got, val);
++
++			if (!slot)
++				return -ENOMEM;
++			check_ovf = false;
++			ovf = kpm_reloc_imm(KPM_RELOC_ABS, loc, slot, 3, 9,
++					    AARCH64_INSN_IMM_12);
++			break;
++		}
++
++		case R_AARCH64_JUMP26:
++		case R_AARCH64_CALL26:
++			/* Support direct BL calls to KP dual-pointer symbols */
++			if (syms[sym_idx].st_shndx == SHN_UNDEF &&
++			    relas[i].r_addend == 0 &&
++			    kpm_is_dual_ptr_sym(sym_name) &&
++			    val) {
++				u64 fn_addr = *(u64 *)(uintptr_t)val;
++
++				if (fn_addr)
++					val = fn_addr;
++			}
++			ovf = kpm_reloc_imm(KPM_RELOC_PREL, loc, val, 2, 26,
++					    AARCH64_INSN_IMM_26);
++			if (ovf == -ERANGE) {
++				u64 plt_addr = kpm_emit_plt(plt, val);
++
++				if (!plt_addr)
++					return -ENOMEM;
++				ovf = kpm_reloc_imm(KPM_RELOC_PREL, loc, plt_addr,
++						    2, 26, AARCH64_INSN_IMM_26);
++			}
++			break;
++
++		default:
++			pr_err("kpm: %s: unsupported AArch64 reloc %u\n",
++			       mod_name, rtype);
++			return -ENOEXEC;
++		}
++
++		if (check_ovf && ovf == -ERANGE) {
++			pr_err("kpm: %s: reloc %u overflow (sym=%s val=0x%llx)\n",
++			       mod_name, rtype, sym_name ? sym_name : "?", val);
++			return -ENOEXEC;
++		}
++	}
++
++	return 0;
++}
++
++/* --------------------------------------------------------------------------
++ * Memory cleanup & section entry extraction helpers
++ * -------------------------------------------------------------------------- */
++
++static void kpm_free_module_mem(struct kpm_module *mod)
++{
++	if (!mod || !mod->mem)
++		return;
++
++	if (mod->total_size) {
++		set_memory_rw((unsigned long)mod->mem,
++			      (int)(mod->total_size >> PAGE_SHIFT));
++		set_memory_nx((unsigned long)mod->mem,
++			      (int)(mod->total_size >> PAGE_SHIFT));
++	}
++	module_memfree(mod->mem);
++	mod->mem = NULL;
++}
++
++static void *kpm_extract_entry(const Elf64_Shdr *shdr, u64 sec_addr)
++{
++	if (!sec_addr || !shdr->sh_size)
++		return NULL;
++	if (shdr->sh_flags & SHF_EXECINSTR)
++		return (void *)(uintptr_t)sec_addr;
++	if (shdr->sh_size < sizeof(void *))
++		return NULL;
++	return *(void **)(uintptr_t)sec_addr;
++}
++
++static struct kpm_module *kpm_find_module_locked(const char *name)
++{
++	struct kpm_module *mod;
++
++	list_for_each_entry(mod, &kpm_mod_list, list) {
++		if (strcmp(mod->name, name) == 0)
++			return mod;
++	}
++	return NULL;
++}
++
++/* --------------------------------------------------------------------------
++ * Load / Unload / Info / List / Control
++ * -------------------------------------------------------------------------- */
++
++static long kpm_load_module(const char *path, const char *args,
++			    const char *event)
++{
++	void *file_buf = NULL;
++	size_t file_size = 0;
++	const Elf64_Ehdr *ehdr;
++	Elf64_Shdr *sechdrs = NULL;
++	const char *shstrtab;
++	size_t shstrtab_sz;
++	int symtab_idx = -1, strtab_idx = -1;
++	int info_idx = -1, init_idx = -1, exit_idx = -1, ctl0_idx = -1, ctl1_idx = -1;
++	const Elf64_Sym *syms;
++	const char *strtab;
++	size_t strtab_sz;
++	u32 num_syms, i;
++	u64 *sec_addrs = NULL;
++	u64 *sym_addrs = NULL;
++	size_t rx_off = 0, ro_off = 0, rw_off = 0;
++	size_t rx_size, ro_size, rw_size, total_size;
++	u32 plt_count = 0, got_count = 0;
++	size_t plt_off = 0, got_off = 0;
++	struct kpm_plt_state plt = { 0 };
++	struct kpm_got_state got = { 0 };
++	struct kpm_module *mod = NULL;
++	long rc;
++
++	kp_compat_init();
++
++	rc = kpm_read_file(path, &file_buf, &file_size);
++	if (rc)
++		return rc;
++
++	ehdr = (const Elf64_Ehdr *)file_buf;
++	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
++	    ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
++	    ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
++	    ehdr->e_type != ET_REL ||
++	    ehdr->e_machine != EM_AARCH64 ||
++	    ehdr->e_shentsize != sizeof(Elf64_Shdr) ||
++	    ehdr->e_shnum == 0 || ehdr->e_shnum > KPM_MAX_SECTIONS ||
++	    ehdr->e_shstrndx >= ehdr->e_shnum) {
++		rc = -ENOEXEC;
++		goto out_file;
++	}
++
++	if (ehdr->e_shoff > file_size ||
++	    (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > file_size - ehdr->e_shoff) {
++		rc = -ENOEXEC;
++		goto out_file;
++	}
++
++	sechdrs = vmalloc((size_t)ehdr->e_shnum * sizeof(Elf64_Shdr));
++	sec_addrs = vzalloc((size_t)ehdr->e_shnum * sizeof(u64));
++	if (!sechdrs || !sec_addrs) {
++		rc = -ENOMEM;
++		goto out_sechdrs;
++	}
++	memcpy(sechdrs, (u8 *)file_buf + ehdr->e_shoff,
++	       (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr));
++
++	/* Validate every section's file bounds and locate key tables */
++	for (i = 0; i < ehdr->e_shnum; i++) {
++		if (sechdrs[i].sh_type != SHT_NOBITS) {
++			if (sechdrs[i].sh_offset > file_size ||
++			    sechdrs[i].sh_size > file_size - sechdrs[i].sh_offset) {
++				rc = -ENOEXEC;
++				goto out_sechdrs;
++			}
++			sechdrs[i].sh_addr = (Elf64_Addr)((u8 *)file_buf + sechdrs[i].sh_offset);
++		}
++		if (sechdrs[i].sh_type == SHT_SYMTAB)
++			symtab_idx = (int)i;
++	}
++
++	shstrtab = (const char *)(uintptr_t)sechdrs[ehdr->e_shstrndx].sh_addr;
++	shstrtab_sz = (size_t)sechdrs[ehdr->e_shstrndx].sh_size;
++	if (!shstrtab || shstrtab_sz == 0 || shstrtab[shstrtab_sz - 1] != '\0') {
++		rc = -ENOEXEC;
++		goto out_sechdrs;
++	}
++
++	if (symtab_idx < 0 || sechdrs[symtab_idx].sh_link >= ehdr->e_shnum) {
++		rc = -ENOEXEC;
++		goto out_sechdrs;
++	}
++	strtab_idx = (int)sechdrs[symtab_idx].sh_link;
++	if (sechdrs[strtab_idx].sh_type != SHT_STRTAB) {
++		rc = -ENOEXEC;
++		goto out_sechdrs;
++	}
++
++	syms = (const Elf64_Sym *)(uintptr_t)sechdrs[symtab_idx].sh_addr;
++	num_syms = (u32)(sechdrs[symtab_idx].sh_size / sizeof(Elf64_Sym));
++	strtab = (const char *)(uintptr_t)sechdrs[strtab_idx].sh_addr;
++	strtab_sz = (size_t)sechdrs[strtab_idx].sh_size;
++	if (!syms || !strtab || strtab_sz == 0) {
++		rc = -ENOEXEC;
++		goto out_sechdrs;
++	}
++
++	/* Locate .kpm.* sections */
++	for (i = 1; i < ehdr->e_shnum; i++) {
++		const char *sname;
++
++		if (sechdrs[i].sh_name >= shstrtab_sz)
++			continue;
++		sname = shstrtab + sechdrs[i].sh_name;
++		if (strcmp(sname, ".kpm.info") == 0)
++			info_idx = (int)i;
++		else if (strcmp(sname, ".kpm.init") == 0)
++			init_idx = (int)i;
++		else if (strcmp(sname, ".kpm.exit") == 0)
++			exit_idx = (int)i;
++		else if (strcmp(sname, ".kpm.ctl0") == 0)
++			ctl0_idx = (int)i;
++		else if (strcmp(sname, ".kpm.ctl1") == 0)
++			ctl1_idx = (int)i;
++	}
++
++	if (info_idx < 0 || init_idx < 0) {
++		pr_err("kpm: missing .kpm.info or .kpm.init in %s\n", path);
++		rc = -ENOEXEC;
++		goto out_sechdrs;
++	}
++
++	/* Ensure special .kpm.* sections are allocated even if SHF_ALLOC was omitted */
++	sechdrs[init_idx].sh_flags |= SHF_ALLOC;
++	if (exit_idx >= 0)
++		sechdrs[exit_idx].sh_flags |= SHF_ALLOC;
++	if (ctl0_idx >= 0)
++		sechdrs[ctl0_idx].sh_flags |= SHF_ALLOC;
++	if (ctl1_idx >= 0)
++		sechdrs[ctl1_idx].sh_flags |= SHF_ALLOC;
++
++	mod = kzalloc(sizeof(*mod), GFP_KERNEL);
++	if (!mod) {
++		rc = -ENOMEM;
++		goto out_sechdrs;
++	}
++
++	kpm_parse_info(mod, (const char *)(uintptr_t)sechdrs[info_idx].sh_addr,
++		       (size_t)sechdrs[info_idx].sh_size);
++	if (!mod->name[0]) {
++		pr_err("kpm: .kpm.info has no name in %s\n", path);
++		rc = -EINVAL;
++		goto out_mod;
++	}
++	if (args && args[0])
++		strlcpy(mod->args, args, sizeof(mod->args));
++
++	/* Check duplicate module name before allocating runtime memory */
++	mutex_lock(&kpm_mod_lock);
++	if (kpm_find_module_locked(mod->name)) {
++		mutex_unlock(&kpm_mod_lock);
++		rc = -EEXIST;
++		goto out_mod;
++	}
++	mutex_unlock(&kpm_mod_lock);
++
++	/* Count worst-case PLT and GOT entries across all RELA sections */
++	for (i = 1; i < ehdr->e_shnum; i++) {
++		const Elf64_Rela *relas;
++		size_t nrel, j;
++
++		if (sechdrs[i].sh_type != SHT_RELA)
++			continue;
++		if (sechdrs[i].sh_info >= ehdr->e_shnum ||
++		    !(sechdrs[sechdrs[i].sh_info].sh_flags & SHF_ALLOC))
++			continue;
++		relas = (const Elf64_Rela *)(uintptr_t)sechdrs[i].sh_addr;
++		nrel = (size_t)(sechdrs[i].sh_size / sizeof(Elf64_Rela));
++		for (j = 0; j < nrel; j++) {
++			u32 rtype = ELF64_R_TYPE(relas[j].r_info);
++
++			if (rtype == R_AARCH64_CALL26 || rtype == R_AARCH64_JUMP26)
++				plt_count++;
++			else if (rtype == R_AARCH64_ADR_GOT_PAGE ||
++				 rtype == R_AARCH64_LD64_GOT_LO12_NC)
++				got_count++;
++		}
++	}
++
++	/* Pass 1: Compute 3-region (RX / RO / RW) layout offsets */
++	for (i = 1; i < ehdr->e_shnum; i++) {
++		size_t align = (size_t)sechdrs[i].sh_addralign;
++		size_t sz = (size_t)sechdrs[i].sh_size;
++
++		if (!(sechdrs[i].sh_flags & SHF_ALLOC) || sz == 0)
++			continue;
++		if (align < 8)
++			align = 8;
++
++		if (sechdrs[i].sh_flags & SHF_EXECINSTR) {
++			rx_off = ALIGN(rx_off, align);
++			sec_addrs[i] = rx_off;
++			rx_off += sz;
++		} else if (sechdrs[i].sh_flags & SHF_WRITE) {
++			rw_off = ALIGN(rw_off, align);
++			sec_addrs[i] = rw_off;
++			rw_off += sz;
++		} else {
++			ro_off = ALIGN(ro_off, align);
++			sec_addrs[i] = ro_off;
++			ro_off += sz;
++		}
++	}
++
++	/* Reserve PLT veneers at end of RX, GOT at end of RO, SHN_COMMON at end of RW */
++	rx_off = ALIGN(rx_off, 8);
++	plt_off = rx_off;
++	rx_off += (size_t)plt_count * KPM_PLT_ENTRY_SIZE;
++
++	ro_off = ALIGN(ro_off, 8);
++	got_off = ro_off;
++	ro_off += (size_t)got_count * KPM_GOT_ENTRY_SIZE;
++
++	sym_addrs = vzalloc((size_t)num_syms * sizeof(u64));
++	if (!sym_addrs) {
++		rc = -ENOMEM;
++		goto out_mod;
++	}
++
++	for (i = 1; i < num_syms; i++) {
++		if (syms[i].st_shndx == SHN_COMMON && syms[i].st_size > 0) {
++			size_t align = (size_t)syms[i].st_value;
++
++			if (align < 8)
++				align = 8;
++			rw_off = ALIGN(rw_off, align);
++			sym_addrs[i] = rw_off; /* temporary offset into RW */
++			rw_off += (size_t)syms[i].st_size;
++		}
++	}
++
++	rx_size = PAGE_ALIGN(rx_off);
++	ro_size = PAGE_ALIGN(ro_off);
++	rw_size = PAGE_ALIGN(rw_off);
++	total_size = rx_size + ro_size + rw_size;
++	if (total_size == 0 || total_size > KPM_MAX_FILE_SIZE) {
++		rc = -ENOEXEC;
++		goto out_syms;
++	}
++
++	mod->mem = module_alloc(total_size);
++	if (!mod->mem) {
++		rc = -ENOMEM;
++		goto out_syms;
++	}
++	memset(mod->mem, 0, total_size);
++	mod->total_size = total_size;
++	mod->rx_size = rx_size;
++	mod->ro_size = ro_size;
++	mod->rw_size = rw_size;
++
++	/* Pass 2: Materialize absolute section addresses & copy PROGBITS data */
++	for (i = 1; i < ehdr->e_shnum; i++) {
++		u64 base;
++
++		if (!(sechdrs[i].sh_flags & SHF_ALLOC) || sechdrs[i].sh_size == 0)
++			continue;
++
++		if (sechdrs[i].sh_flags & SHF_EXECINSTR)
++			base = (u64)(uintptr_t)mod->mem;
++		else if (sechdrs[i].sh_flags & SHF_WRITE)
++			base = (u64)(uintptr_t)mod->mem + rx_size + ro_size;
++		else
++			base = (u64)(uintptr_t)mod->mem + rx_size;
++
++		sec_addrs[i] += base;
++		if (sechdrs[i].sh_type != SHT_NOBITS) {
++			memcpy((void *)(uintptr_t)sec_addrs[i],
++			       (const void *)(uintptr_t)sechdrs[i].sh_addr,
++			       (size_t)sechdrs[i].sh_size);
++		}
++	}
++
++	plt.base = (u8 *)mod->mem + plt_off;
++	plt.max = plt_count;
++	got.base = (u64 *)((u8 *)mod->mem + rx_size + got_off);
++	got.max = got_count;
++
++	/* Pass 3: Resolve all ELF symbols */
++	for (i = 1; i < num_syms; i++) {
++		u16 shndx = syms[i].st_shndx;
++
++		if (shndx == SHN_ABS) {
++			sym_addrs[i] = syms[i].st_value;
++		} else if (shndx == SHN_COMMON) {
++			if (syms[i].st_size > 0)
++				sym_addrs[i] += (u64)(uintptr_t)mod->mem + rx_size + ro_size;
++		} else if (shndx == SHN_UNDEF) {
++			const char *sname;
++			unsigned long addr;
++
++			if (syms[i].st_name >= strtab_sz) {
++				rc = -ENOEXEC;
++				goto out_mem;
++			}
++			sname = strtab + syms[i].st_name;
++			if (!sname[0])
++				continue;
++
++			addr = sukisu_compact_find_symbol(sname);
++			if (!addr && ELF64_ST_BIND(syms[i].st_info) != STB_WEAK) {
++				pr_err("kpm: %s: unresolved symbol '%s'\n",
++				       mod->name, sname);
++				rc = -ENOENT;
++				goto out_mem;
++			}
++			sym_addrs[i] = (u64)addr;
++		} else if (shndx < ehdr->e_shnum) {
++			if (sec_addrs[shndx])
++				sym_addrs[i] = sec_addrs[shndx] + syms[i].st_value;
++		}
++	}
++
++	/* Pass 4: Apply all SHT_RELA relocations */
++	for (i = 1; i < ehdr->e_shnum; i++) {
++		if (sechdrs[i].sh_type != SHT_RELA)
++			continue;
++		if (sechdrs[i].sh_info >= ehdr->e_shnum) {
++			rc = -ENOEXEC;
++			goto out_mem;
++		}
++		rc = kpm_apply_rela_section(sechdrs, &sechdrs[i], syms, num_syms,
++					    strtab, strtab_sz, sym_addrs, sec_addrs,
++					    &plt, &got, mod->name);
++		if (rc)
++			goto out_mem;
++	}
++
++	/* Extract module entry points after relocations have resolved pointers */
++	mod->init_fn = (kpm_init_fn_t)kpm_extract_entry(&sechdrs[init_idx],
++							sec_addrs[init_idx]);
++	if (!mod->init_fn) {
++		pr_err("kpm: %s: null .kpm.init entry\n", mod->name);
++		rc = -ENOEXEC;
++		goto out_mem;
++	}
++	if (exit_idx >= 0)
++		mod->exit_fn = (kpm_exit_fn_t)kpm_extract_entry(&sechdrs[exit_idx],
++								sec_addrs[exit_idx]);
++	if (ctl0_idx >= 0)
++		mod->ctl0_fn = (kpm_ctl0_fn_t)kpm_extract_entry(&sechdrs[ctl0_idx],
++								sec_addrs[ctl0_idx]);
++	if (ctl1_idx >= 0)
++		mod->ctl1_fn = (kpm_ctl1_fn_t)kpm_extract_entry(&sechdrs[ctl1_idx],
++								sec_addrs[ctl1_idx]);
++
++	/* Apply strict W^X page permissions and flush icache */
++	if (rx_size) {
++		unsigned long rx_addr = (unsigned long)mod->mem;
++
++		flush_icache_range(rx_addr, rx_addr + rx_size);
++		set_memory_ro(rx_addr, (int)(rx_size >> PAGE_SHIFT));
++		set_memory_x(rx_addr, (int)(rx_size >> PAGE_SHIFT));
++	}
++	if (ro_size) {
++		unsigned long ro_addr = (unsigned long)mod->mem + rx_size;
++
++		set_memory_ro(ro_addr, (int)(ro_size >> PAGE_SHIFT));
++		set_memory_nx(ro_addr, (int)(ro_size >> PAGE_SHIFT));
++	}
++	if (rw_size) {
++		unsigned long rw_addr = (unsigned long)mod->mem + rx_size + ro_size;
++
++		set_memory_rw(rw_addr, (int)(rw_size >> PAGE_SHIFT));
++		set_memory_nx(rw_addr, (int)(rw_size >> PAGE_SHIFT));
++	}
++
++	/* Release temporary ELF loading buffers before executing init() */
++	vfree(sym_addrs);
++	vfree(sec_addrs);
++	vfree(sechdrs);
++	vfree(file_buf);
++	sym_addrs = NULL;
++	sec_addrs = NULL;
++	sechdrs = NULL;
++	file_buf = NULL;
++
++	/* Invoke KPM_INIT(args, event, NULL) */
++	rc = mod->init_fn(mod->args, (event && event[0]) ? event : "load-file", NULL);
++	if (rc != 0) {
++		pr_err("kpm: %s: init failed (%ld)\n", mod->name, rc);
++		synchronize_rcu();
++		kpm_free_module_mem(mod);
++		kfree(mod);
++		return rc;
++	}
++
++	mutex_lock(&kpm_mod_lock);
++	if (kpm_find_module_locked(mod->name)) {
++		mutex_unlock(&kpm_mod_lock);
++		if (mod->exit_fn)
++			mod->exit_fn(NULL);
++		synchronize_rcu();
++		kpm_free_module_mem(mod);
++		kfree(mod);
++		return -EEXIST;
++	}
++	list_add_tail(&mod->list, &kpm_mod_list);
++	mutex_unlock(&kpm_mod_lock);
++
++	pr_info("kpm: loaded '%s' v%s (rx=%zu ro=%zu rw=%zu plt=%u)\n",
++		mod->name, mod->version[0] ? mod->version : "?",
++		mod->rx_size, mod->ro_size, mod->rw_size, plt.used);
++	return 0;
++
++out_mem:
++	kpm_free_module_mem(mod);
++out_syms:
++	vfree(sym_addrs);
++out_mod:
++	kfree(mod);
++out_sechdrs:
++	vfree(sec_addrs);
++	vfree(sechdrs);
++out_file:
++	vfree(file_buf);
++	return rc;
++}
++
++static long __nocfi kpm_unload_module(const char *name)
++{
++	struct kpm_module *mod;
++	long rc = 0;
++
++	if (!name || !name[0])
++		return -EINVAL;
++
++	mutex_lock(&kpm_mod_lock);
++	mod = kpm_find_module_locked(name);
++	if (!mod) {
++		mutex_unlock(&kpm_mod_lock);
++		return -ENOENT;
++	}
++	list_del(&mod->list);
++	mutex_unlock(&kpm_mod_lock);
++
++	if (mod->exit_fn)
++		rc = mod->exit_fn(NULL);
++
++	synchronize_rcu();
++	kpm_free_module_mem(mod);
++	pr_info("kpm: unloaded '%s' (rc=%ld)\n", mod->name, rc);
++	kfree(mod);
++	return rc;
++}
++
++static long kpm_count_modules(void)
++{
++	struct kpm_module *mod;
++	long count = 0;
++
++	mutex_lock(&kpm_mod_lock);
++	list_for_each_entry(mod, &kpm_mod_list, list)
++		count++;
++	mutex_unlock(&kpm_mod_lock);
++	return count;
++}
++
++static long kpm_list_modules(char *buf, size_t size)
++{
++	struct kpm_module *mod;
++	size_t pos = 0;
++
++	if (!buf || size == 0)
++		return -EINVAL;
++
++	buf[0] = '\0';
++	mutex_lock(&kpm_mod_lock);
++	list_for_each_entry(mod, &kpm_mod_list, list) {
++		pos += scnprintf(buf + pos, size - pos, "%s%s",
++				 pos ? "\n" : "", mod->name);
++		if (pos + 1 >= size)
++			break;
++	}
++	mutex_unlock(&kpm_mod_lock);
++	return (long)pos;
++}
++
++static long kpm_get_info(const char *name, char *buf, size_t size)
++{
++	struct kpm_module *mod;
++	long len;
++
++	if (!name || !name[0] || !buf || size == 0)
++		return -EINVAL;
++
++	mutex_lock(&kpm_mod_lock);
++	mod = kpm_find_module_locked(name);
++	if (!mod) {
++		mutex_unlock(&kpm_mod_lock);
++		return -ENOENT;
++	}
++	len = (long)scnprintf(buf, size,
++			      "name=%s\nversion=%s\nlicense=%s\nauthor=%s\ndescription=%s\nargs=%s",
++			      mod->name, mod->version, mod->license,
++			      mod->author, mod->description, mod->args);
++	mutex_unlock(&kpm_mod_lock);
++	return len;
++}
++
++static long __nocfi kpm_control0(const char *name, const char *args,
++				 char __user *out_msg, int outlen)
++{
++	struct kpm_module *mod;
++	kpm_ctl0_fn_t fn;
++
++	if (!name || !name[0])
++		return -EINVAL;
++
++	mutex_lock(&kpm_mod_lock);
++	mod = kpm_find_module_locked(name);
++	if (!mod) {
++		mutex_unlock(&kpm_mod_lock);
++		return -ENOENT;
++	}
++	fn = mod->ctl0_fn;
++	mutex_unlock(&kpm_mod_lock);
++
++	if (!fn)
++		return -EOPNOTSUPP;
++
++	return fn(args ? args : "", out_msg, outlen);
++}
++
++long __nocfi kpm_runtime_control1(const char *name, void *a1, void *a2, void *a3)
++{
++	struct kpm_module *mod;
++	kpm_ctl1_fn_t fn;
++
++	if (!name || !name[0])
++		return -EINVAL;
++
++	mutex_lock(&kpm_mod_lock);
++	mod = kpm_find_module_locked(name);
++	if (!mod) {
++		mutex_unlock(&kpm_mod_lock);
++		return -ENOENT;
++	}
++	fn = mod->ctl1_fn;
++	mutex_unlock(&kpm_mod_lock);
++
++	if (!fn)
++		return -EOPNOTSUPP;
++
++	return fn(a1, a2, a3);
++}
++
++/* --------------------------------------------------------------------------
++ * Native Runtime Bridge Dispatcher (replaces kpimg __arm64_sys_truncate)
++ * -------------------------------------------------------------------------- */
++
++long kpm_runtime_dispatch(unsigned long op, unsigned long a1, unsigned long a2,
++			  unsigned long a3, unsigned long a4)
++{
++	if (op == SUKISU_KPM_PROBE) {
++		kp_compat_init();
++		return SUKISU_KPM_ABI_VERSION;
++	}
++	if (op == SUKISU_KPM_LOAD)
++		return kpm_load_module((const char *)a1, (const char *)a2, NULL);
++	if (op == SUKISU_KPM_LOAD_EVENT)
++		return kpm_load_module((const char *)a1, (const char *)a2,
++				       (const char *)a3);
++	if (op == SUKISU_KPM_UNLOAD)
++		return kpm_unload_module((const char *)a1);
++	if (op == SUKISU_KPM_NUM)
++		return kpm_count_modules();
++	if (op == SUKISU_KPM_LIST)
++		return kpm_list_modules((char *)a1, (size_t)a2);
++	if (op == SUKISU_KPM_INFO)
++		return kpm_get_info((const char *)a1, (char *)a2, (size_t)a3);
++	if (op == SUKISU_KPM_CONTROL)
++		return kpm_control0((const char *)a1, (const char *)a2,
++				    (char __user *)a3, (int)a4);
++	if (op == SUKISU_KPM_VERSION) {
++		if (!a1 || !a2)
++			return -EINVAL;
++		return (long)scnprintf((char *)a1, (size_t)a2, "%s",
++				       KPM_KP_VERSION_STR);
++	}
++	return -EOPNOTSUPP;
++}
+diff --git a/kernel/extension/kpm/kpm_transit.S b/kernel/extension/kpm/kpm_transit.S
+new file mode 100644
+index 00000000..eab6e1ca
+--- /dev/null
++++ b/kernel/extension/kpm/kpm_transit.S
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * AArch64 transit trampolines for KPM hook_wrap / fp_hook_wrap.
++ *
++ * Shadow Call Stack (CONFIG_SHADOW_CALL_STACK) safe:
++ *   x18 is never modified here; C callees (kpm_hook_chain_dispatch and the
++ *   original kernel function) maintain x18 symmetrically on their own frames.
++ *
++ * Fully SMP / preemption reentrant: all hook_fargs state lives on the
++ * current thread's kernel stack.
++ */
++
++#include <linux/linkage.h>
++#include "kpm_internal.h"
++
++	.text
++	.align 2
++
++/*
++ * kpm_transit_entry:
++ *   Entered from a per-chain 32-byte RX stub with:
++ *     x16 = struct kpm_hook_chain *chain
++ *     x0..x7 = original function arguments 0..7
++ *     [sp + 0..24] = caller's stack arguments 8..11 (valid only if argno > 8)
++ *
++ * Stack frame (0xe0 = 224 bytes, 16-byte aligned):
++ *   [sp + 0x00] : saved x29, x30
++ *   [sp + 0x10] : saved x19, x20
++ *   [sp + 0x20] : struct kpm_hook_fargs (184 bytes, 0x20..0xd7)
++ *                 +0x00 (0x20): chain
++ *                 +0x08 (0x28): skip_origin + pad
++ *                 +0x10 (0x30): local.data[0..7] (64 bytes)
++ *                 +0x50 (0x70): ret
++ *                 +0x58 (0x78): args[0..7]  (64 bytes -> 0x78..0xb7)
++ *                 +0x98 (0xb8): args[8..11] (32 bytes -> 0xb8..0xd7)
++ *   [sp + 0xd8] : 8-byte alignment pad
++ */
++ENTRY(kpm_transit_entry)
++	sub	sp, sp, #0xe0
++	stp	x29, x30, [sp, #0x00]
++	mov	x29, sp
++	stp	x19, x20, [sp, #0x10]
++
++	/* Capture register arguments x0..x7 */
++	stp	x0, x1, [sp, #0x78]
++	stp	x2, x3, [sp, #0x88]
++	stp	x4, x5, [sp, #0x98]
++	stp	x6, x7, [sp, #0xa8]
++
++	/* Initialize fargs header, local storage, ret, and stack-arg slots */
++	str	x16, [sp, #0x20]
++	str	xzr, [sp, #0x28]
++	stp	xzr, xzr, [sp, #0x30]
++	stp	xzr, xzr, [sp, #0x40]
++	stp	xzr, xzr, [sp, #0x50]
++	stp	xzr, xzr, [sp, #0x60]
++	str	xzr, [sp, #0x70]
++	stp	xzr, xzr, [sp, #0xb8]
++	stp	xzr, xzr, [sp, #0xc8]
++
++	/* Copy stack args 8..11 only up to chain->argno */
++	ldr	w9, [x16, #KPM_CHAIN_ARGNO_OFF]
++	cmp	w9, #8
++	b.le	1f
++	add	x10, sp, #0xe0
++	ldr	x11, [x10, #0x00]
++	str	x11, [sp, #0xb8]
++	cmp	w9, #9
++	b.le	1f
++	ldr	x11, [x10, #0x08]
++	str	x11, [sp, #0xc0]
++	cmp	w9, #10
++	b.le	1f
++	ldr	x11, [x10, #0x10]
++	str	x11, [sp, #0xc8]
++	cmp	w9, #11
++	b.le	1f
++	ldr	x11, [x10, #0x18]
++	str	x11, [sp, #0xd0]
++1:
++	mov	x0, x16
++	add	x1, sp, #0x20
++	bl	kpm_hook_chain_dispatch
++
++	/* Return fargs.ret in x0 */
++	ldr	x0, [sp, #0x70]
++	ldp	x19, x20, [sp, #0x10]
++	ldp	x29, x30, [sp, #0x00]
++	add	sp, sp, #0xe0
++	ret
++ENDPROC(kpm_transit_entry)
++
++/*
++ * u64 kpm_call_origin_12(void *fn, const u64 *args, int argno)
++ *   x0 = origin function pointer
++ *   x1 = pointer to args[0..11]
++ *   w2 = argno
++ */
++ENTRY(kpm_call_origin_12)
++	sub	sp, sp, #48
++	stp	x29, x30, [sp, #32]
++	add	x29, sp, #32
++
++	mov	x16, x0
++	mov	x17, x1
++
++	cmp	w2, #8
++	b.le	1f
++	ldp	x9, x10, [x17, #64]
++	stp	x9, x10, [sp, #0]
++	ldp	x11, x12, [x17, #80]
++	stp	x11, x12, [sp, #16]
++1:
++	ldp	x0, x1, [x17, #0]
++	ldp	x2, x3, [x17, #16]
++	ldp	x4, x5, [x17, #32]
++	ldp	x6, x7, [x17, #48]
++	blr	x16
++
++	ldp	x29, x30, [sp, #32]
++	add	sp, sp, #48
++	ret
++ENDPROC(kpm_call_origin_12)
+diff --git a/kernel/extension/kpm/super_access.c b/kernel/extension/kpm/super_access.c
+index 9e3f8c07..c762a282 100644
+--- a/kernel/extension/kpm/super_access.c
++++ b/kernel/extension/kpm/super_access.c
+@@ -153,7 +153,7 @@ DEFINE_MEMBER(task_struct, parent)
+ DEFINE_MEMBER(task_struct, group_leader)
+ DEFINE_MEMBER(task_struct, mm)
+ DEFINE_MEMBER(task_struct, active_mm)
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0) && !defined(KSU_TASK_STRUCT_HAS_THREAD_PID)
+ DEFINE_MEMBER(task_struct, pids[PIDTYPE_PID].pid)
+ #else
+ DEFINE_MEMBER(task_struct, thread_pid)
+@@ -194,7 +194,9 @@ static struct DynamicStructInfo *dynamic_struct_infos[] = {
+ int sukisu_super_find_struct(const char *struct_name, size_t *out_size,
+                              int *out_members)
+ {
+-    for (size_t i = 0;
++    size_t i;
++
++    for (i = 0;
+          i < (sizeof(dynamic_struct_infos) / sizeof(dynamic_struct_infos[0]));
+          i++) {
+         struct DynamicStructInfo *info = dynamic_struct_infos[i];
+@@ -223,13 +225,15 @@ EXPORT_SYMBOL(sukisu_super_find_struct);
+ int sukisu_super_access(const char *struct_name, const char *member_name,
+                         size_t *out_offset, size_t *out_size)
+ {
+-    for (size_t i = 0;
++    size_t i, i1;
++
++    for (i = 0;
+          i < (sizeof(dynamic_struct_infos) / sizeof(dynamic_struct_infos[0]));
+          i++) {
+         struct DynamicStructInfo *info = dynamic_struct_infos[i];
+ 
+         if (strcmp(struct_name, info->name) == 0) {
+-            for (size_t i1 = 0; i1 < info->count; i1++) {
++            for (i1 = 0; i1 < info->count; i1++) {
+                 if (strcmp(info->members[i1].name, member_name) == 0) {
+                     if (out_offset)
+                         *out_offset = info->members[i1].offset;
+@@ -261,16 +265,18 @@ EXPORT_SYMBOL(sukisu_super_access);
+ int sukisu_super_container_of(const char *struct_name, const char *member_name,
+                               void *ptr, void **out_ptr)
+ {
++    size_t i, i1;
++
+     if (ptr == NULL)
+         return -3;
+ 
+-    for (size_t i = 0;
++    for (i = 0;
+          i < (sizeof(dynamic_struct_infos) / sizeof(dynamic_struct_infos[0]));
+          i++) {
+         struct DynamicStructInfo *info = dynamic_struct_infos[i];
+ 
+         if (strcmp(struct_name, info->name) == 0) {
+-            for (size_t i1 = 0; i1 < info->count; i1++) {
++            for (i1 = 0; i1 < info->count; i1++) {
+                 if (strcmp(info->members[i1].name, member_name) == 0) {
+                     *out_ptr = (void *)DYNAMIC_CONTAINER_OF(
+                         info->members[i1].offset, ptr);
 diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
 index 5945bd16..2b16339a 100644
 --- a/kernel/feature/adb_root.c
@@ -1592,7 +5672,7 @@ index 154a466d..498d8796 100644
  void ksu_adb_root_init(void);
  
 diff --git a/kernel/feature/avc_spoof.c b/kernel/feature/avc_spoof.c
-index 7e213dfb..e0e211c3 100644
+index 7e213dfb..869802b9 100644
 --- a/kernel/feature/avc_spoof.c
 +++ b/kernel/feature/avc_spoof.c
 @@ -4,12 +4,17 @@
@@ -1613,7 +5693,31 @@ index 7e213dfb..e0e211c3 100644
  /*
   * AVC logging receives a target SID.  This feature changes only the SID used
   * for audit rendering; it does not change the AVC decision or SELinux policy.
-@@ -124,6 +129,8 @@ void ksu_avc_spoof_disable(void)
+@@ -51,7 +56,7 @@ static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
+     tsid = (u32 *)&PT_REGS_PARM3(regs);
+ #endif
+ 
+-    if (*tsid == su_sid || *tsid == ksu_sid) {
++    if ((su_sid && *tsid == su_sid) || *tsid == ksu_sid) {
+         pr_info_ratelimited("avc_spoof: replace tsid %u with %u\n", *tsid, priv_app_sid);
+         *tsid = priv_app_sid;
+     }
+@@ -96,10 +101,11 @@ static int get_avc_sids(void)
+ 
+     ret = security_secctx_to_secid("u:r:su:s0", strlen("u:r:su:s0"), &su_sid);
+     if (ret) {
+-        pr_info("avc_spoof: su SID not found\n");
+-        return ret;
++        su_sid = 0;
++        pr_info("avc_spoof: su SID not found (optional)\n");
++    } else {
++        pr_info("avc_spoof: su SID: %u\n", su_sid);
+     }
+-    pr_info("avc_spoof: su SID: %u\n", su_sid);
+ 
+     ret = security_secctx_to_secid("u:r:ksu:s0", strlen("u:r:ksu:s0"), &ksu_sid);
+     if (ret) {
+@@ -124,6 +130,8 @@ void ksu_avc_spoof_disable(void)
  #ifdef CONFIG_KPROBES
      pr_info("avc_spoof: unregister slow_avc_audit kprobe\n");
      destroy_avc_kprobe(&slow_avc_audit_kp);
@@ -1622,7 +5726,7 @@ index 7e213dfb..e0e211c3 100644
  #endif
      atomic_set(&disable_spoof, 1);
      pr_info("avc_spoof: slow_avc_audit spoofing disabled\n");
-@@ -131,6 +138,12 @@ void ksu_avc_spoof_disable(void)
+@@ -131,6 +139,12 @@ void ksu_avc_spoof_disable(void)
  
  void ksu_avc_spoof_enable(void)
  {
@@ -1635,7 +5739,7 @@ index 7e213dfb..e0e211c3 100644
      int ret = get_avc_sids();
  
      if (ret) {
-@@ -157,7 +170,11 @@ void ksu_avc_spoof_enable(void)
+@@ -157,7 +171,11 @@ void ksu_avc_spoof_enable(void)
  
  static int avc_spoof_feature_get(u64 *value)
  {
@@ -1647,7 +5751,7 @@ index 7e213dfb..e0e211c3 100644
      return 0;
  }
  
-@@ -165,6 +182,15 @@ static int avc_spoof_feature_set(u64 value)
+@@ -165,6 +183,15 @@ static int avc_spoof_feature_set(u64 value)
  {
      bool enable = value != 0;
  
@@ -1663,7 +5767,7 @@ index 7e213dfb..e0e211c3 100644
      if (enable == ksu_avc_spoof_enabled) {
          pr_info("avc_spoof: no need to change\n");
          return 0;
-@@ -198,7 +224,7 @@ void ksu_avc_spoof_late_init(void)
+@@ -198,7 +225,7 @@ void ksu_avc_spoof_late_init(void)
  
  void __init ksu_avc_spoof_init(void)
  {
@@ -1673,7 +5777,7 @@ index 7e213dfb..e0e211c3 100644
      return;
  #endif
 diff --git a/kernel/feature/kernel_umount.c b/kernel/feature/kernel_umount.c
-index 7e337abf..5dae358e 100644
+index 7e337abf..9a4e90b9 100644
 --- a/kernel/feature/kernel_umount.c
 +++ b/kernel/feature/kernel_umount.c
 @@ -13,10 +13,16 @@
@@ -1716,8 +5820,8 @@ index 7e337abf..5dae358e 100644
 +
 +    // if there isn't any module mounted or kernel umount is disabled, skip umount
 +    // unless the target is explicitly protected by Hideapps SU force-hide.
-+    bool hideapp_force = ksu_hideapps_is_uid_hidden(new_uid) &&
-+                         ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE);
++    bool hideapp_force = ksu_hideapps_is_uid_hidden_with_flag(
++        new_uid, KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE);
 +    if (!hideapp_force && (!ksu_module_mounted || !ksu_kernel_umount_enabled)) {
 +        goto skip_umount_task;
 +    }
@@ -1920,10 +6024,10 @@ index 45f0fbcb..feacb37c 100644
                           "proc_mounts_operations");
      if (ret)
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 010894e7..7a9de24b 100644
+index 010894e7..da0d0875 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
-@@ -1574,15 +1574,192 @@ allow:
+@@ -1574,15 +1574,228 @@ allow:
      goto out;
  }
  
@@ -1980,7 +6084,21 @@ index 010894e7..7a9de24b 100644
 +
 +struct page *ksu_selinux_hide_get_fake_status_page(void)
 +{
++    struct selinux_state *stock = selinux_ksu_get_stock_state();
++
++    if (likely(stock)) {
++        struct page *page = selinux_kernel_status_page(stock);
++
++        if (likely(page))
++            return page;
++    }
++
 +    return ksu_selinux_hide_ensure_fake_status_page();
++}
++
++bool ksu_selinux_hide_is_enabled(void)
++{
++    return static_branch_unlikely(&ksu_selinux_hide_414_key);
 +}
 +
 +bool ksu_selinux_hide_should_mask_current(void)
@@ -1998,11 +6116,33 @@ index 010894e7..7a9de24b 100644
 +    return false;
 +}
 +
++struct selinux_state *ksu_selinux_hide_get_effective_state(struct selinux_state *real_state)
++{
++    if (ksu_selinux_hide_should_mask_current()) {
++        struct selinux_state *stock = selinux_ksu_get_stock_state();
++
++        if (likely(stock))
++            return stock;
++    }
++
++    return real_state;
++}
++
++bool ksu_selinux_hide_is_sid_nonstock(struct selinux_state *real_state, u32 sid)
++{
++    return selinux_ksu_is_sid_nonstock(real_state, sid);
++}
++
 +bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len)
 +{
 +    static const char *const ksu_types[] = {
 +        "ksu",
 +        "ksu_file",
++        "zygisk_file",
++        "adbroot",
++        "adbroot_exec",
++        "adbroot_service",
++        "adbroot_data_file",
 +        "su",
 +        "su_exec",
 +        "magisk",
@@ -2118,7 +6258,7 @@ index 010894e7..7a9de24b 100644
  }
  
  void ksu_selinux_hide_drop_backup_if_unused(void)
-@@ -1591,10 +1768,12 @@ void ksu_selinux_hide_drop_backup_if_unused(void)
+@@ -1591,10 +1804,12 @@ void ksu_selinux_hide_drop_backup_if_unused(void)
  
  void ksu_selinux_hide_handle_second_stage(void)
  {
@@ -2132,10 +6272,10 @@ index 010894e7..7a9de24b 100644
  
  #endif
 diff --git a/kernel/feature/selinux_hide.h b/kernel/feature/selinux_hide.h
-index 5a043710..e9c4380b 100644
+index 5a043710..17e26437 100644
 --- a/kernel/feature/selinux_hide.h
 +++ b/kernel/feature/selinux_hide.h
-@@ -1,10 +1,18 @@
+@@ -1,10 +1,22 @@
  #ifndef __KSU_H_SELINUX_HIDE
  #define __KSU_H_SELINUX_HIDE
  
@@ -2147,6 +6287,7 @@ index 5a043710..e9c4380b 100644
 +#include <linux/types.h>
 +
 +struct page;
++struct selinux_state;
 +
 +void ksu_selinux_hide_init(void);
 +void ksu_selinux_hide_exit(void);
@@ -2154,9 +6295,12 @@ index 5a043710..e9c4380b 100644
 +void ksu_selinux_hide_handle_second_stage(void);
 +void ksu_selinux_hide_handle_post_fs_data(void);
 +
++bool ksu_selinux_hide_is_enabled(void);
 +bool ksu_selinux_hide_should_mask_current(void);
 +bool ksu_selinux_hide_is_ctx_hidden(const char *ctx, size_t len);
 +struct page *ksu_selinux_hide_get_fake_status_page(void);
++struct selinux_state *ksu_selinux_hide_get_effective_state(struct selinux_state *real_state);
++bool ksu_selinux_hide_is_sid_nonstock(struct selinux_state *real_state, u32 sid);
  
  #endif
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
@@ -2844,6 +6988,23 @@ index e97ca209..f4c02956 100644
 +    susfs_start_sdcard_monitor_fn();
 +#endif
  }
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index 2ebda3f1..4e982bf6 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -584,10 +584,10 @@ static void ksu_adjust_init_rc_size(void __user *st_size_ptr, size_t size_len)
+     if (!st_size_ptr)
+         return;
+ 
+-    if (!ksu_copy_from_user_nofault(&size, st_size_ptr, size_len)) {
++    if (!ksu_copy_from_user_retry(&size, st_size_ptr, size_len)) {
+         new_size = size + extra;
+         pr_info("adding rc len: %ld -> %ld (static=%zu module=%zu)\n", size, new_size, ksu_rc_len, module_rc_len);
+-        if (!ksu_copy_to_user_nofault(st_size_ptr, &new_size, size_len)) {
++        if (!ksu_copy_to_user_retry(st_size_ptr, &new_size, size_len)) {
+             pr_info("added rc len\n");
+         } else {
+             pr_err("add rc len failed: statbuf 0x%lx\n", (unsigned long)st_size_ptr);
 diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
 index 4b297b32..8ed81907 100644
 --- a/kernel/selinux/rules.c
