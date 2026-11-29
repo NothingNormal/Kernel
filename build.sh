@@ -213,6 +213,8 @@ make -j$(( $(nproc --all) + 2 )) O=out \
                       READELF="${TOOLCHAIN_BIN}/llvm-readelf" \
                       STRIP="${TOOLCHAIN_BIN}/llvm-strip" \
                       OBJSIZE="${TOOLCHAIN_BIN}/llvm-size" \
+                      KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE:-0x2eb}" \
+                      KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH:-2c7933576dd1a9b9005a8ed91462528045eb17aaa98c03fd4f6820a7931a8c28}" \
                       CONFIG_NO_ERROR_ON_MISMATCH=y
 rc=$?
 if command -v ccache >/dev/null 2>&1; then ccache -s 2>/dev/null | head -15; fi
@@ -232,8 +234,10 @@ else
 echo -e " Kernel Compile Successful"
 cp -a AnyKernel3 AnyKernel
 cp out/arch/arm64/boot/Image.gz AnyKernel
+[ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel
+[ -f out/arch/arm64/boot/dtb.img ] && cp out/arch/arm64/boot/dtb.img AnyKernel/dtb
 cd AnyKernel
-zip -r9 Sixfaced-V5-OriginSU-miatoll-${TANGGAL}.zip *
+zip -r9 Sixfaced-V5-KazeSU-miatoll-${TANGGAL}.zip *
 cd ../
 fi
 }

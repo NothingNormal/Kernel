@@ -520,7 +520,7 @@ jobs:
       # asset and leaves the release title, notes, tag and any other asset
       # (e.g. the KSU variant) untouched.
       - name: Publish zip to the 'latest' release
-        if: success() && github.ref != 'refs/heads/bakasu' && github.ref != 'refs/heads/OriginSU'
+        if: success() && github.ref != 'refs/heads/bakasu' && github.ref != 'refs/heads/OriginSU' && github.ref != 'refs/heads/kazesu'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -587,6 +587,22 @@ jobs:
           OUT="$RUNNER_TEMP/Sixfaced-miatoll-OriginSU.zip"
           cp "$SRC" "$OUT"
           ls -lh "$SRC" "$OUT"
+          gh release upload latest "$OUT" --clobber
+          gh release view latest --json assets \
+            -q '.assets[] | .name + "  " + (.size|tostring) + " bytes"'
+
+      # kazesu branch only. Publishes Sixfaced-miatoll-KazeSU.zip onto 'latest'.
+      - name: Publish KazeSU zip to the 'latest' release
+        if: success() && github.ref == 'refs/heads/kazesu'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          SRC=$(ls -1 AnyKernel/Sixfaced-*.zip | head -1)
+          OUT="$RUNNER_TEMP/Sixfaced-miatoll-KazeSU.zip"
+          cp "$SRC" "$OUT"
+          ls -lh "$SRC" "$OUT"
+          gh release view latest --json tagName -q '.tagName'
           gh release upload latest "$OUT" --clobber
           gh release view latest --json assets \
             -q '.assets[] | .name + "  " + (.size|tostring) + " bytes"'
