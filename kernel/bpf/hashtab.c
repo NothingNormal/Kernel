@@ -1175,8 +1175,10 @@ static int htab_lru_map_update_elem(struct bpf_map *map, void *key, void *value,
 		       l_new->key + round_up(map->key_size, 8), value);
 
 	ret = htab_lock_bucket(htab, b, hash, &flags);
-	if (ret)
+	if (ret) {
+		htab_lru_push_free(htab, l_new);
 		return ret;
+	}
 
 	l_old = lookup_elem_raw(head, hash, key, key_size);
 
@@ -1298,8 +1300,11 @@ static int __htab_lru_percpu_map_update_elem(struct bpf_map *map, void *key,
 	}
 
 	ret = htab_lock_bucket(htab, b, hash, &flags);
-	if (ret)
+	if (ret) {
+		if (l_new)
+			bpf_lru_push_free(&htab->lru, &l_new->lru_node);
 		return ret;
+	}
 
 	l_old = lookup_elem_raw(head, hash, key, key_size);
 
@@ -1682,8 +1687,11 @@ again_nocopy:
 	/* do not grab the lock unless need it (bucket_cnt > 0). */
 	if (locked) {
 		ret = htab_lock_bucket(htab, b, batch, &flags);
-		if (ret)
+		if (ret) {
+			bucket_cnt = 0;
+			locked = false;
 			goto next_batch;
+		}
 	}
 
 	bucket_cnt = 0;

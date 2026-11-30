@@ -11,7 +11,7 @@ CONFIG_TASK_XACCT=y
 CONFIG_TASK_IO_ACCOUNTING=y
 CONFIG_PSI=y
 CONFIG_LRU_GEN=y
-CONFIG_LRU_GEN_ENABLED=y
+# CONFIG_LRU_GEN_ENABLED is not set
 CONFIG_RCU_EXPERT=y
 CONFIG_RCU_FAST_NO_HZ=y
 CONFIG_RCU_NOCB_CPU=y
@@ -22,7 +22,7 @@ CONFIG_PELT_UTIL_HALFLIFE_16=y
 CONFIG_CGROUPS=y
 CONFIG_BLK_CGROUP=y
 CONFIG_CGROUP_SCHED=y
-CONFIG_FAIR_GROUP_SCHED=y
+# CONFIG_FAIR_GROUP_SCHED is not set
 CONFIG_CGROUP_FREEZER=y
 CONFIG_CPUSETS=y
 CONFIG_CGROUP_CPUACCT=y
@@ -30,7 +30,7 @@ CONFIG_CGROUP_BPF=y
 CONFIG_NAMESPACES=y
 CONFIG_PID_NS=y
 CONFIG_SCHED_CASS=y
-CONFIG_SCHED_BORE=y
+# CONFIG_SCHED_BORE is not set
 CONFIG_SCHED_TUNE=y
 CONFIG_CPUSET_ASSIST=y
 CONFIG_CPUSET_AUDIO_APP="0-3"
@@ -239,7 +239,7 @@ CONFIG_IPV6_VTI=y
 CONFIG_IPV6_MULTIPLE_TABLES=y
 CONFIG_IPV6_SUBTREES=y
 CONFIG_NETFILTER=y
-CONFIG_BRIDGE_NETFILTER=y
+# CONFIG_BRIDGE_NETFILTER is not set
 CONFIG_NF_CONNTRACK=y
 CONFIG_NF_CONNTRACK_SECMARK=y
 CONFIG_NF_CONNTRACK_EVENTS=y
@@ -913,10 +913,10 @@ CONFIG_MACVLAN=y
 # firmware file into a 60 second userspace stall.
 # ---------------------------------------------------------------------------
 
-CONFIG_CFS_BANDWIDTH=y
-CONFIG_MEMCG=y
-CONFIG_MEMCG_SWAP=y
-CONFIG_MEMCG_SWAP_ENABLED=y
+# CONFIG_CFS_BANDWIDTH is not set
+# CONFIG_MEMCG is not set
+# CONFIG_MEMCG_SWAP is not set
+# CONFIG_MEMCG_SWAP_ENABLED is not set
 CONFIG_CGROUP_PIDS=y
 CONFIG_CGROUP_DEVICE=y
 CONFIG_CGROUP_NET_PRIO=y
@@ -944,7 +944,7 @@ CONFIG_CGROUP_NET_PRIO=y
 # pacing). Appending rather than editing the tuning block keeps that commit
 # readable.
 # ---------------------------------------------------------------------------
-CONFIG_DEFAULT_BBR=y
+CONFIG_DEFAULT_CUBIC=y
 
 # ---------------------------------------------------------------------------
 # own commit: BPF 5.15 needs the tracing stack compiled in, but not kprobes.
@@ -968,12 +968,12 @@ CONFIG_DEFAULT_BBR=y
 # BINARY_PRINTF is set; TRACING selects it, but it is stated here anyway so an
 # edit to this file cannot turn it into a link error.
 # ---------------------------------------------------------------------------
-CONFIG_UPROBES=y
-CONFIG_UPROBE_EVENTS=y
-CONFIG_PROBE_EVENTS=y
+# CONFIG_UPROBES is not set
+# CONFIG_UPROBE_EVENTS is not set
+# CONFIG_PROBE_EVENTS is not set
 CONFIG_STACKTRACE=y
 CONFIG_FTRACE=y
-CONFIG_BPF_EVENTS=y
+# CONFIG_BPF_EVENTS is not set
 CONFIG_BINARY_PRINTF=y
 CONFIG_BPF_JIT_DEFAULT_ON=y
 

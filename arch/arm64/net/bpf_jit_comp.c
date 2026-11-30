@@ -760,8 +760,19 @@ emit_cond_jmp:
 
 	case BPF_STX | BPF_ATOMIC | BPF_W:
 	case BPF_STX | BPF_ATOMIC | BPF_DW:
-		if (!off) {
+		/*
+		 * FETCH/XCHG overwrite src and CMPXCHG overwrites R0 via LDXR
+		 * before STLXR; avoid aliasing the base address register.
+		 */
+		if (!off &&
+		    (imm == BPF_ADD || imm == BPF_AND ||
+		     imm == BPF_OR || imm == BPF_XOR ||
+		     (imm == BPF_CMPXCHG && dst != bpf2a64[BPF_REG_0]) ||
+		     (imm != BPF_CMPXCHG && dst != src))) {
 			reg = dst;
+		} else if (!off) {
+			emit(A64_MOV(1, tmp, dst), ctx);
+			reg = tmp;
 		} else {
 			emit_a64_mov_i(1, tmp, off, ctx);
 			emit(A64_ADD(1, tmp, tmp, dst), ctx);

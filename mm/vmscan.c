@@ -3732,8 +3732,13 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 	VM_BUG_ON(max_seq > READ_ONCE(lrugen->max_seq));
 
 	if (alloc) {
-		args = kvzalloc_node(size_of_mm_walk_args(), GFP_KERNEL, nid);
-		if (WARN_ON_ONCE(!args))
+		unsigned int noio_flag = memalloc_noio_save();
+
+		args = kvzalloc_node(size_of_mm_walk_args(),
+				     GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN,
+				     nid);
+		memalloc_noio_restore(noio_flag);
+		if (!args)
 			return false;
 	}
 
@@ -3758,7 +3763,8 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 
 	if (!last) {
 		/* the foreground aging prefers not to wait */
-		if (!current_is_kswapd() && sc->priority <= DEF_PRIORITY - 2)
+		if (!current_is_kswapd() && sc->priority <= DEF_PRIORITY - 2 &&
+		    (sc->gfp_mask & __GFP_IO))
 			wait_event_killable(mm_list->nodes[nid].wait,
 					    max_seq < READ_ONCE(lrugen->max_seq));
 
