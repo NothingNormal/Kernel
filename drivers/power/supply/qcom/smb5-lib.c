@@ -1712,7 +1712,7 @@ int smblib_set_icl_current(struct smb_charger *chg, int icl_ua)
 	bool suspend = (icl_ua <= USBIN_25MA);
 	union power_supply_propval pval = {0, };
 
-	smblib_err(chg, "set icl current = %d\n", icl_ua);
+	smblib_dbg(chg, PR_MISC, "set icl current = %d\n", icl_ua);
 
 
 	if (suspend)
@@ -2699,7 +2699,7 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 {
 	int rc;
 
-	dump_stack();
+	smblib_dbg(chg, PR_MISC, "input_suspend=%d\n", val->intval);
 
 	/* vote 0mA when suspended */
 	rc = vote(chg->usb_icl_votable, USER_VOTER, (bool)val->intval, 0);
@@ -3151,7 +3151,7 @@ static int smblib_dp_pulse(struct smb_charger *chg)
 {
 	int rc;
 
-	smblib_err(chg, "dp_pulse entry\n");
+	smblib_dbg(chg, PR_MISC, "dp_pulse entry\n");
 	/* QC 3.0 increment */
 	rc = smblib_masked_write(chg, CMD_HVDCP_2_REG, SINGLE_INCREMENT_BIT,
 			SINGLE_INCREMENT_BIT);
@@ -3166,7 +3166,7 @@ static int smblib_dm_pulse(struct smb_charger *chg)
 {
 	int rc;
 
-	smblib_err(chg, "dm_pulse entry\n");
+	smblib_dbg(chg, PR_MISC, "dm_pulse entry\n");
 	/* QC 3.0 decrement */
 	rc = smblib_masked_write(chg, CMD_HVDCP_2_REG, SINGLE_DECREMENT_BIT,
 			SINGLE_DECREMENT_BIT);
@@ -3282,7 +3282,7 @@ int smblib_dp_dm(struct smb_charger *chg, int val)
 	/* if raise_vbus work is running, ignore dp_dm pulses */
 	if (chg->raise_vbus_to_detect)
 		return rc;
-	smblib_err(chg, "smblib_dp_dm val=%d\n", val);
+	smblib_dbg(chg, PR_MISC, "smblib_dp_dm val=%d\n", val);
 	switch (val) {
 	case POWER_SUPPLY_DP_DM_DP_PULSE:
 		/*
