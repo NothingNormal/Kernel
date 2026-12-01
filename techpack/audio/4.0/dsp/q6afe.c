@@ -756,7 +756,10 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 					atomic_set(&this_afe.clk_status, payload[1]);
 				else
 					atomic_set(&this_afe.status, payload[1]);
-				if (payload[0] == AFE_PORT_CMD_SET_PARAM_V2 &&
+				if ((payload[0] == AFE_PORT_CMD_SET_PARAM_V2 ||
+				     payload[0] == AFE_PORT_CMD_SET_PARAM_V3 ||
+				     payload[0] == AFE_SVC_CMD_SET_PARAM ||
+				     payload[0] == AFE_SVC_CMD_SET_PARAM_V2) &&
 				    payload[1] == ADSP_EBADPARAM)
 					pr_debug("%s: cmd = 0x%x returned error = 0x%x\n",
 						__func__, payload[0], payload[1]);
