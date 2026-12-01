@@ -2126,7 +2126,7 @@ static int security_preserve_bools(struct selinux_state *state,
 				   struct policydb *newpolicydb);
 
 #ifdef CONFIG_KSU
-#define KSU_STOCK_MAX_HIDDEN_TYPES 8
+#define KSU_STOCK_MAX_HIDDEN_TYPES 24
 static struct selinux_state ksu_stock_selinux_state;
 static struct selinux_ss ksu_stock_selinux_ss;
 static u32 ksu_stock_max_type_id __read_mostly;
@@ -2141,6 +2141,22 @@ static void selinux_ksu_sanitize_stock_types(struct policydb *policydb)
 		"adbroot_exec",
 		"adbroot_service",
 		"adbroot_data_file",
+		"su",
+		"su_exec",
+		"ksu",
+		"ksu_file",
+		"zygisk_file",
+		"magisk",
+		"magisk_file",
+		"kernelsu",
+		"kazesu",
+		"sukisu",
+		"apatch",
+		"lsposed",
+		"riru",
+		"zygisk",
+		"shamiko",
+		"tricky_store",
 	};
 	struct type_datum *typdatum;
 	u32 count = 0;

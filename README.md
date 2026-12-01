@@ -1,163 +1,174 @@
-# Obsidian Kernel — Xiaomi `miatoll` (Qualcomm SM7125 / SM6250)
+# Obsidian Kernel — Xiaomi `miatoll` (`SM6250` / QTI `atoll`)
 
-> **Language / اللغة:** [English](#english) · [العربية](#العربية)
+**Author / Maintainer:** [AbdoElbanaa](https://github.com/AbdoAhmedElbanaa)
+**Repository:** [FinalEditing/kernel_xiaomi_sm6250](https://github.com/FinalEditing/kernel_xiaomi_sm6250) (`kazesu` branch)
+**Companion Manager:** [FinalEditing/KazeSU](https://github.com/FinalEditing/KazeSU) (`com.kazesu.manager`)
 
-A customized Linux `4.14.357` kernel for Xiaomi Snapdragon 720G (`atoll` / `miatoll`) devices by **AbdoElbanaa**, built with LLVM/Clang ThinLTO + Polly and integrated with **Obsidian AI Engine**, **14 CPUFreq Governors**, **KazeSU** (`v1.0.2-35070-obsidian`, UAPI 7), **SUSFS v2.4.0**, **NoMount**, **Native ARM64 KPM**, **Hideapps SU (ABI v3)**, hardware **WLED5 Anti-Flicker DC Dimming**, **KCAL**, and hardware **Bypass Charging**.
-
----
-
-<a name="english"></a>
-
-## English
-
-### Supported Devices (`miatoll`)
-Configured in [`AnyKernel3/anykernel.sh`](AnyKernel3/anykernel.sh) for **Android 11 – 17** (`supported.versions=11-17`):
-- **Redmi Note 9 Pro** (`joyeuse`)
-- **Redmi Note 9S** (`curtana`)
-- **Redmi Note 9 Pro Max** (`excalibur`)
-- **POCO M2 Pro** (`gram`)
+> **[English Documentation](#english-documentation)** · **[التوثيق الكامل بالعربية](#التوثيق-الكامل-بالعربية)**
 
 ---
 
-### Core Architecture & Compiler Stack
-- **Kernel Base:** Linux `4.14.357` (`CONFIG_LOCALVERSION="-Obsidian-v1"`)
-- **Unified Kernel Identity:** `CONFIG_FAKE_UNAME_5_15=y` exporting `5.15.207-Obsidian` consistently across `uname()` and `/proc/version`
-- **Toolchain & Optimizations:** LLVM/Clang 20 (`r547379` / Neutron Clang via `build.sh`) with `LLVM=1`, `LLVM_IAS=1`, `CONFIG_LTO_CLANG=y`, `CONFIG_THINLTO=y`, `CONFIG_LLVM_POLLY=y`, `CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y`, `CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y`
-- **Kernel Hardening:** `CONFIG_SHADOW_CALL_STACK=y`, `CONFIG_CC_STACKPROTECTOR_STRONG=y`, `CONFIG_SLAB_FREELIST_RANDOM=y`, `CONFIG_SLAB_FREELIST_HARDENED=y`, `CONFIG_ARM64_SW_TTBR0_PAN=y`, `CONFIG_ARM64_SSBD=y`
+## English Documentation
+
+### 1. Device & Android Compatibility
+
+| Item | Details |
+| :--- | :--- |
+| **Platform / SoC** | Qualcomm SM6250 / QTI `atoll` (`CONFIG_ARCH_ATOLL=y`, `CONFIG_ARCH_SDMMAGPIE=y`) |
+| **Supported Devices (`miatoll`)** | Redmi Note 9 Pro (`joyeuse`) · Redmi Note 9S (`curtana`) · Redmi Note 9 Pro Max (`excalibur`) · POCO M2 Pro (`gram`) |
+| **Android Versions** | Android 11 – Android 17 (`AnyKernel3` `supported.versions=11-17`; KazeSU Manager `minSdk 24` / `targetSdk 37`) |
+| **Kernel Base** | Linux `4.14.357` (`CONFIG_LOCALVERSION="-Obsidian-v1"`) |
+| **Reported Kernel Identity** | Uniform `5.15.207-Obsidian` via `CONFIG_FAKE_UNAME_5_15=y` (synchronized across `uname()`, `/proc/version`, and runtime `os.version`) |
+| **Compiler & Linker** | LLVM 20 Clang (`clang-r547379` / Neutron Clang), `LLVM=1`, `LLVM_IAS=1`, ThinLTO (`CONFIG_THINLTO=y`), `CONFIG_LLVM_POLLY=y` |
 
 ---
 
-### Features Overview
+### 2. Core Features & Subsystems
 
-#### 1. Obsidian AI Engine & Companion App
-- **In-Kernel Real-Time Workload Classifier** (`CONFIG_OBSIDIAN_AI_ENGINE=y` in `kernel/sched/obsidian_ai.c`):
-  - Fixed-point `Q10` neural feature extraction & classifier tracking PELT/RT scheduler load, LITTLE/BIG cluster frequencies, Adreno 618 GPU load (`kgsl_pwrctrl.c`), touch activity, `PSI` pressure, and predictive thermal gradient (`dT/dt`) with skin/chassis thermal sensor separation (`quiet-therm-usr`, `sdm-skin-therm-usr`, `chg-skin-therm-usr` vs CPU/GPU die sensors).
-  - Automatically pauses sampling on screen-off via `msm_drm_register_client` for zero idle battery drain.
-  - Exposes live telemetry and tunables under `/sys/kernel/obsidian_ai/`:
-    - Read/Write: `enabled`, `mode`, `sample_interval_ms`, `hysteresis_ms`, `override_class`, `weights`
-    - Read-Only: `features`, `state` (with `sysfs_notify`), `stats`
-- **Companion Controller:** [Obsidian Studio](https://github.com/AbdoAhmedElbanaa/ObsidianStudio) (`com.abdoelbanaa.obsidianstudio`) for live CPU/GPU telemetry, governor/hardware tuning, battery analytics, per-app profiles, and Obsidian AI calibration.
+#### A. Toolchain Optimization & Kernel Hardening
+- **Clang ThinLTO + Polly + Performance Optimization:** `CONFIG_LTO_CLANG=y`, `CONFIG_THINLTO=y`, `CONFIG_LLVM_POLLY=y`, `CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y`, `CONFIG_INLINE_OPTIMIZATION=y`, `CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y`, `CONFIG_TOOLS_SUPPORT_RELR=y`, `CONFIG_JUMP_LABEL=y`.
+- **Memory & Control-Flow Hardening:** `CONFIG_SHADOW_CALL_STACK=y`, `CONFIG_CC_STACKPROTECTOR_STRONG=y`, `CONFIG_SLAB_FREELIST_RANDOM=y`, `CONFIG_SLAB_FREELIST_HARDENED=y`, `CONFIG_ARM64_SW_TTBR0_PAN=y`, `CONFIG_ARM64_SSBD=y`, `CONFIG_SECCOMP=y`, `CONFIG_SECCOMP_FILTER=y`.
 
-#### 2. Scheduler & 14 Built-in CPUFreq Governors
-- **Scheduler Stack:** `SCHED_CASS=y`, `CONFIG_DEFAULT_USE_ENERGY_AWARE=y` (EAS), `PELT` (`CONFIG_PELT_UTIL_HALFLIFE_16=y`), `CONFIG_SCHED_TUNE=y`, `CONFIG_UCLAMP_TASK=y`, `CONFIG_UCLAMP_TASK_GROUP=y`, `CONFIG_MSM_PERFORMANCE=y` (with `CONFIG_SCHED_WALT` and `CONFIG_CPU_BOOST` disabled cleanly to avoid heat spikes and frequency stuck issues), plus `Cambyses` scheduler updates (`kernel/sched/features.h`) and custom `CONFIG_CPUSET_ASSIST=y` pin mappings.
-- **14 CPUFreq Governors** (`schedutil` default, per-policy `policy0` LITTLE / `policy6` BIG tunables under `/sys/devices/system/cpu/cpufreq/policy*/<governor>/`):
-  - **Custom Scheduler-Driven (`kernel/sched/`, PELT/SchedTune/UCLAMP + `fast_switch`):**
-    - `gaming` — Low-latency gaming with `hispeed_freq`, `floor_freq`, `frame_hold_us`, `util_margin`, and one-shot boost trigger
-    - `devkit` — Sustained compile/programming workloads (`EMA` smoothing, `sustained_freq`, `sustained_load`, `turbo_load`, `turbo_hold_us`)
-    - `schedhorizon` — Two-tier daily balance (`efficient_freq`, `up_delay`, `hispeed_freq`)
-    - `pixutil` — Pixel-style UI responsiveness (`rt_freq_boost`, `hispeed_freq`)
-    - `schedsave` — Battery-focused scaling with `soft_max_freq` and `overload_threshold` escape
-  - **Custom DBS Polling (`drivers/cpufreq/`):**
-    - `elementalx` — Classic responsive/battery balance (`gboost`, `active_floor_freq`, `up_threshold`, `down_differential`)
-    - `alucard` — Dual-regime OPP frequency step-pumping (`freq_responsiveness`, inc/dec thresholds & pump steps)
-  - **Built-in Standard Governors:** `schedutil` (default), `interactive` (updated `dynamic_switching` API), `ondemand`, `conservative`, `performance`, `powersave`, `userspace`
+#### B. Obsidian AI Engine, Scheduler & CPUFreq Governors
+- **Obsidian AI Engine (`CONFIG_OBSIDIAN_AI_ENGINE=y`):** Real-time in-kernel workload classifier (`kernel/sched/obsidian_ai.c`) exposing live sysfs controls and telemetry under `/sys/kernel/obsidian_ai/`:
+  - Read/Write: `enabled`, `mode`, `sample_interval_ms`, `hysteresis_ms`, `override_class`, `weights`
+  - Read-Only: `features`, `state`, `stats`
+  - **Calibrated Thermal Probing:** Distinguishes skin/chassis thermal sensors (`quiet-therm-usr`, `sdm-skin-therm-usr`, `chg-skin-therm-usr`) from CPU/GPU die sensors (`cpu-1-0-usr`, `gpuss-0-usr`) so normal die temperatures do not trigger false thermal guards when the chassis is cool.
+- **14 Built-in CPUFreq Governors (`schedutil` default on boot):**
+  - **Scheduler-Driven:** `schedutil`, `gaming`, `devkit`, `schedhorizon`, `pixutil`, `schedsave`
+  - **Classic / Polling:** `performance`, `powersave`, `userspace`, `ondemand`, `conservative`, `interactive`, `elementalx`, `alucard`
+- **Scheduling & Power Architecture:** `CONFIG_SCHED_CASS=y`, `CONFIG_SCHED_TUNE=y`, `CONFIG_UCLAMP_TASK=y`, `CONFIG_UCLAMP_TASK_GROUP=y`, `CONFIG_DEFAULT_USE_ENERGY_AWARE=y`, `CONFIG_PELT_UTIL_HALFLIFE_16=y`, `CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`, `CONFIG_CPUSET_ASSIST=y` (`AUDIO_APP`, `BG`, `CAMERA`, `FG`, `RESTRICTED`, `SYSTEM_BG`), `CONFIG_MSM_PERFORMANCE=y` (with `CPU_BOOST` & `SCHED_WALT` kept disabled for thermal balance).
 
-#### 3. Root, Modules, SELinux & Process Isolation
-- **KazeSU (`v1.0.2-35070-obsidian`, UAPI 7)** from [FinalEditing/KazeSU](https://github.com/FinalEditing/KazeSU):
-  - Manual-hook integration (`CONFIG_KSU_MANUAL_HOOK=y`, `CONFIG_KSU_MANUAL_SU=y`, `CONFIG_KSU_STEALTH=y`, no `KPROBES` dependency)
-  - **Native 4.14 ARM64 KPM Runtime (`CONFIG_KPM=y`)** with KPM symbol hiding in `kernel/kallsyms.c`
-  - **Pinned KazeSU Manager Verification:**
-    - Package: `com.kazesu.manager`
-    - Signature Size: `0x33f` (831 bytes)
-    - Certificate SHA-256: `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`
-- **SUSFS v2.4.0** (`CONFIG_KSU_SUSFS=y` with all 11 sub-options enabled: `SUS_PATH`, `SUS_MOUNT`, `SUS_KSTAT`, `SPOOF_UNAME`, `ENABLE_LOG`, `HIDE_KSU_SUSFS_SYMBOLS`, `SPOOF_CMDLINE_OR_BOOTCONFIG`, `OPEN_REDIRECT`, `SUS_MAP`, `PRIORITY_UID_FILTER`)
-- **NoMount VFS Path Redirection (`CONFIG_NOMOUNT=y`, v22)** built directly into kernel with fast UID bypass integration for Hideapps SU
-- **Hideapps SU (ABI v3)** (`KernelSU/kernel/extension/hideapps.c`):
-  - Per-app isolation profiles (`BANKING`, `GAMING`, `LIGHT`, `CUSTOM`) across 12 isolation flags
-  - Kernel-enforced FUSE/SDCardFS & VFS name guard (`fs/namei.c`, `fs/readdir.c`) hiding `Android/{data,obb,media}/<pkg>` and custom storage paths (e.g. `/sdcard/MT2`) for isolated scopes
-  - Companion Cloak, Custom Paths, Smart Detector, procfs/cgroup/cpuset/maps/smaps/mountinfo/stat/`PRIO_USER`/`TracerPid` isolation
-- **SELinux Policy-State Masking:** Synchronized `selinux_kernel_status_page` (`sequence=2`, `policyload=1`) aligned with `avc_ss_reset` (`avd.seqno=1`), clean rejection of non-stock KSU contexts, and consistent enforcement visibility across hidden scopes
+#### C. Memory, Compression, I/O & Filesystems
+- **ZRAM + LZ4 + Entropy:** `CONFIG_ZRAM=y` (`lz4` default, `CONFIG_CRYPTO_LZ4KD=y`, `CONFIG_ZRAM_ENTROPY=y`, `CONFIG_ZRAM_ENTROPY_THRESHOLD=100000`), ZRAM atomic slot-unlock RMW optimization, and LZ4 HC bounds fix.
+- **`kcompressd v0.5`:** Asynchronous background swap-page compression worker (`mm/page_io.c`, `/proc/sys/vm/kcompressd`).
+- **Reclaim & Virtual Memory:** `CONFIG_LRU_GEN=y` (MGLRU compiled in for opt-in enablement), `CONFIG_PSI=y`, `CONFIG_BALANCE_ANON_FILE_RECLAIM=y`, `CONFIG_OPLUS_MM_HACKS=y`, bounded reclaim behavior, and backported stability fixes across `EXT4`, `F2FS`, `EROFS`, `FUSE`, and Android `Binder`.
+- **Storage & Encryption:** `CONFIG_CFQ_GROUP_IOSCHED=y`, `CONFIG_BLK_INLINE_ENCRYPTION=y`, `CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK=y`.
 
-#### 4. Memory, Compression, Filesystems & Networking
-- **Memory & ZRAM:** `CONFIG_ZRAM=y` (`lz4` default + `CONFIG_ZRAM_ENTROPY=y`), atomic read-modify-write avoidance on ZRAM slot unlock, `lz4hc_compress.c` wild-copy guard, `kcompressd v0.5` (`vm.kcompressd` sysctl in `mm/page_io.c`), `CONFIG_LRU_GEN=y` (MGLRU compiled in), `CONFIG_PSI=y`, `CONFIG_BALANCE_ANON_FILE_RECLAIM=y`
-- **Filesystems & Binder:** Android 13–17 compatibility fixes across `binder.c`, `ext4`, `f2fs`, `erofs`, and `fuse`, plus `CONFIG_BLK_INLINE_ENCRYPTION=y`
-- **Networking & BPF:** `CONFIG_BPF_SYSCALL=y`, `CONFIG_BPF_JIT_ALWAYS_ON=y`, `CONFIG_CGROUP_BPF=y` with arm64 BPF JIT/hashtab crash fixes (`c0c133d6fd16`), `NET_SCH_FQ_CODEL=y`, `tcp_bic.ko` & `tcp_htcp.ko` modules, and security fixes for USB net/Bluetooth L2CAP/HID
+#### D. Display, Power, Audio & Device Hardware
+- **WLED5 Anti-Flicker DC Dimming & CABC Lock:** Hardware-calibrated DC dimming via `/sys/devices/platform/anti_flicker` (`mode`, `dc`, `threshold`, `status`), locking `qcom-spmi-wled` CABC modulation off in Low Light mode while smoothly compensating luminance in 10-bit SDE DSPP PCC alongside KCAL and DisplayTransform matrices.
+- **KCAL Color Calibration (`CONFIG_DRM_MSM_KCAL_CTRL=y`):** Full SDE DSPP color tuning with clean neutral PA HSIC register reset on disable.
+- **Hardware Bypass Charging (`BYPASS_VOTER`):** Isolates bypass voting (`CHG_DISABLE`, `CP_DISABLE`, `PL_DISABLE`) in `drivers/power/supply/qcom/smb5-lib.c` while keeping `USBIN -> VPH_PWR` active, emitting immediate `power_supply_changed()` uevents and exposing writeable `constant_charge_current_max`.
+- **Hardware & Dmesg Polish:**
+  - `aw8624` haptics (`CONFIG_AW8624_HAPTIC=y`) reset settle and transient probe recovery hardening.
+  - `NFC_NQ` (`CONFIG_NFC_NQ=y`) with SNxxx HAL read control and GPIO status reporting.
+  - Quieted benign telemetry/probe log noise across `ds28e16`, `smb5-lib`, `qg-soc`, `qpnp-qg`, and `techpack/audio` (`q6afe` `ADSP_EBADPARAM`).
 
-#### 5. Display, Power, Haptics, NFC & Audio
-- **WLED5 Anti-Flicker DC Dimming + CABC Lock:** Hardware-calibrated PM6150L WLED5 backlight current floor + 10-bit SDE DSPP PCC optical brightness compensation (composed cleanly with KCAL & Night Light) via `/sys/devices/platform/anti_flicker/{mode,dc,threshold,status}`
-- **KCAL Display Calibration (`CONFIG_DRM_MSM_KCAL_CTRL=y`):** Full RGB/Hue/Saturation/Value/Contrast controls (`/sys/devices/platform/kcal_ctrl.0/`) with clean neutral PA HSIC reset on disable
-- **Hardware Bypass Charging (`BYPASS_VOTER`):** True USBIN-to-VPH_PWR power bypass isolated from `USER_VOTER` and thermal/JEITA voters (`smb5-lib.c` / `qpnp-smb5.c`), supporting `POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED` / `CHARGING_ENABLED` and writable `constant_charge_current_max`
-- **Hardware Stability & Log Hygiene:** `aw8624` haptic reset-settle recovery fix, `SNxxx` NFC HAL read control & GPIO status (`drivers/nfc/nq-nci.c`), and `pr_debug` log cleanup across `ds28e16`, `qg-soc`, `qpnp-qg`, `smb5`, and `q6afe` ADSP
+#### E. Networking, BPF & Security Backports
+- **eBPF Stability:** `CONFIG_BPF_SYSCALL=y`, `CONFIG_BPF_JIT_ALWAYS_ON=y`, `CONFIG_BPF_JIT_DEFAULT_ON=y`, `CONFIG_CGROUP_BPF=y` with BPF JIT & hashtab crash fixes.
+- **Networking Stack:** `cubic` default TCP congestion control (`tcp_bic.ko` and `tcp_htcp.ko` loadable modules built), `CONFIG_NET_SCH_FQ_CODEL=y`, `CONFIG_NET_SCH_HTB=y`, `CONFIG_NF_TABLES=y`, `NF_NAT` IPv4/IPv6 masquerading.
+- **CIP Security Backports:** Validated USB endpoint descriptors (`kaweth`, `kalmia`, `pegasus`, `cdc-phonet`), HID report bounds (`wacom`), and Bluetooth L2CAP/MGMT payload validation.
+
+#### F. KazeSU Root, Kernel Modules & Privacy Isolation Stack
+- **KazeSU (`CONFIG_KSU=y`, Manual Hook + Stealth):**
+  - Uses explicit manual hooks (`CONFIG_KSU_MANUAL_HOOK=y`, `CONFIG_KSU_MANUAL_SU=y`, `CONFIG_KSU_STEALTH=y`, UAPI 7) with KPROBES disabled.
+  - Strictly pinned to `com.kazesu.manager` signed with Obsidian Manager key (`KSU_EXPECTED_SIZE=0x33f`, cert SHA-256: `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`).
+- **SUSFS v2.4.0 Addon:** All 11 `CONFIG_KSU_SUSFS_*` options enabled (`SUS_PATH`, `SUS_MOUNT`, `SUS_KSTAT`, `SPOOF_UNAME`, `ENABLE_LOG`, `HIDE_KSU_SUSFS_SYMBOLS`, `SPOOF_CMDLINE_OR_BOOTCONFIG`, `OPEN_REDIRECT`, `SUS_MAP`, `PRIORITY_UID_FILTER`).
+- **NoMount VFS Redirection (`CONFIG_NOMOUNT=y` + `CONFIG_KEYS=y`):** Built-in kernel VFS path redirection backend.
+- **Native 4.14 ARM64 KPM (`CONFIG_KPM=y`):** Native 4.14 kernel module loader with KPM symbol hiding in `kallsyms`.
+- **Hideapps SU (ABI v3) & Runtime Consistency Hardening:**
+  - 12 per-app / profile isolation layers, custom path hiding rules, Companion Cloak, NoMount direct bypass, Smart Detector, and live kernel audit in KazeSU Manager.
+  - VFS + FUSE/SDCardFS `lookup` & `readdir` name isolation (`fs/namei.c`, `fs/readdir.c`, `hideapps.c`) covering `Android/{data,obb,media}/<pkg>` and external storage custom paths (`/sdcard/...`, `/storage/emulated/...`, `/mnt/user/...`).
+  - SELinux stock-state surface masking with synchronized policy status counters (`status.sequence` / `status.policyload` aligned with `avd.seqno`).
+  - `TracerPid` masking (`fs/proc/array.c`) for isolated targets, clean `uname` / `/proc/version` identity parity, and resetprop hardening in `ksud`.
 
 ---
 
-### Downloads & Flashing
-1. **Kernel Flashable Zip (`Obsidian-AI-KazeSU-miatoll-*.zip`):** [FinalEditing/kernel_xiaomi_sm6250 Releases](https://github.com/FinalEditing/kernel_xiaomi_sm6250/releases)
-2. **Paired KazeSU Manager APK (`com.kazesu.manager`, signed `0x33f`):** [FinalEditing/KazeSU Releases](https://github.com/FinalEditing/KazeSU/releases)
-3. **Obsidian Studio App:** [AbdoAhmedElbanaa/ObsidianStudio](https://github.com/AbdoAhmedElbanaa/ObsidianStudio)
+### 3. Flashing & Paired Manager
 
-**Flashing Steps:**
-- Flash the AnyKernel3 `.zip` in recovery (TWRP / OrangeFox / PBRP).
-- Install the matching **KazeSU Manager** release APK from `FinalEditing/KazeSU` (must match the pinned `0x33f` certificate to receive root status & manager access).
-- Reboot and enjoy!
+1. Download the latest `Obsidian-AI-KazeSU-miatoll-*.zip` from [**Kernel Releases**](https://github.com/FinalEditing/kernel_xiaomi_sm6250/releases/latest).
+2. Download and install the matching **Obsidian KazeSU Manager** (`KazeSU_*_arm64-v8a-release.apk` or `universal-release.apk`) from [**KazeSU Releases**](https://github.com/FinalEditing/KazeSU/releases/latest).
+   - **Important:** Only APKs signed with the Obsidian Manager certificate (`0x33f`, SHA-256 `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`) are authorized by this kernel build.
+3. Flash the AnyKernel3 zip in a `miatoll`-compatible recovery (AnyKernel3 automatically backs up `boot` and `dtbo` to `/sdcard/backup_boot.img` and `/sdcard/backup_dtbo.img` before patching).
 
 ---
 
-### Building from Source
+### 4. Building from Source
 
 ```bash
-git clone -b kazesu https://github.com/FinalEditing/kernel_xiaomi_sm6250.git
+git clone https://github.com/FinalEditing/kernel_xiaomi_sm6250.git -b kazesu
 cd kernel_xiaomi_sm6250
-chmod +x build.sh
 ./build.sh
 ```
 
-`build.sh` clones the pinned `FinalEditing/KazeSU` revision (`KSU_REF` inside `build.sh`), builds with Clang + ThinLTO + Polly using `vendor/xiaomi/miatoll_defconfig` with `KSU_EXPECTED_SIZE=0x33f` and `KSU_EXPECTED_HASH=72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`, and generates an AnyKernel3 zip. A portable 4.14 kernel-side patch is also maintained at [`scripts/kazesu-4.14.patch`](scripts/kazesu-4.14.patch).
+- Portable Linux 4.14 kernel patch for KazeSU + KPM + SUSFS + Hideapps SU + SELinux hide is tracked in [`scripts/kazesu-4.14.patch`](scripts/kazesu-4.14.patch).
+- Automated builds run via [`.github/workflows/build-kernel.yml`](.github/workflows/build-kernel.yml).
 
 ---
 
-<a name="العربية"></a>
+## التوثيق الكامل بالعربية
 
-## العربية
+### ١. التوافق والأجهزة المدعومة
 
-كيرنل **Obsidian** المبني على Linux `4.14.357` لأجهزة شاومي `miatoll` (معالج Snapdragon 720G) بتطوير **AbdoElbanaa**، مترجم بـ LLVM/Clang 20 مع ThinLTO + Polly، ومجهّز بمحرك **Obsidian AI Engine**، و**14 حاكم معالج (CPUFreq Governors)**، و**KazeSU** (`v1.0.2-35070-obsidian`)، و**SUSFS v2.4.0**، و**NoMount**، و**KPM أصلي لـ ARM64 4.14**، و**Hideapps SU (ABI v3)**، مع تحسينات العتاد والشاشة والشحن.
-
-### الأجهزة المدعومة (`miatoll`)
-مدعوم لأنظمة **أندرويد 11 إلى 17** (`supported.versions=11-17`):
-- **Redmi Note 9 Pro** (`joyeuse`)
-- **Redmi Note 9S** (`curtana`)
-- **Redmi Note 9 Pro Max** (`excalibur`)
-- **POCO M2 Pro** (`gram`)
-
-### أبرز المميزات المدمجة
-
-#### 1. محرك الذكاء الاصطناعي اللحظي (`Obsidian AI Engine`)
-- مصنّف أحمال عصبي يعمل بالحسابات الصحيحة الثابتة (`Q10 Fixed-Point`) داخل الكيرنل عبر `/sys/kernel/obsidian_ai/`.
-- يراقب حمل المجدول `PELT/RT`، ترددات `LITTLE/BIG`، حمل معالج الرسوميات Adreno 618 من `kgsl_pwrctrl.c`، معدل اللمس، ضغط الذاكرة `PSI`، ومعدل تغير حرارة الهيكل `dT/dt` مع فصل حساسات الهيكل عن حساسات الشريحة، ويتوقف تلقائياً عند إطفاء الشاشة لتوفير البطارية.
-- متوافق مباشرة مع تطبيق **[Obsidian Studio](https://github.com/AbdoAhmedElbanaa/ObsidianStudio)** للمراقبة اللحظية، البروفايلات، والتحكم الكامل بالعتاد والذكاء الاصطناعي.
-
-#### 2. المجدول و14 حاكم معالج مدمج (`CPUFreq Governors`)
-- الافتراضي عند الإقلاع هو `schedutil` مع دعم ضبط مستقل لكل عنقود (`policy0` لأنوية LITTLE و`policy6` لأنوية BIG)، وتفعيل `SCHED_CASS` و`EAS` و`UCLAMP` و`MSM_PERFORMANCE`.
-- **5 حكام مخصصون يعتمدون على المجدول:** `gaming` (للألعاب وتقليل التقطيع)، `devkit` (للبرمجة والـ build المستمر)، `schedhorizon` (توازن يومي)، `pixutil` (سلاسة واجهة بأسلوب Pixel)، `schedsave` (توفير بطارية عميق مع أمان ضد التهنيج).
-- **حاكما DBS Polling مخصصان:** `elementalx` و`alucard`.
-- **الحكام القياسيون المفعّلون:** `schedutil`، `interactive`، `ondemand`، `conservative`، `performance`، `powersave`، `userspace`.
-
-#### 3. الروت، الوحدات، العزل، وإخفاء الحالة (`KazeSU + SUSFS + NoMount + Hideapps SU`)
-- **KazeSU (`v1.0.2-35070-obsidian`, UAPI 7):** وضع Manual Hook بدون الاعتماد على `KPROBES`، مع دعم **KPM Native ARM64 لـ 4.14** وإخفاء رموزه من `kallsyms`.
-- **تطبيق المدير المتطابق والموقّع:**
-  - الحزمة: `com.kazesu.manager`
-  - حجم التوقيع: `0x33f` | بصمة SHA-256: `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`
-- **SUSFS v2.4.0** بجميع خياراته الـ 11 مفعّلة بالكامل في الكيرنل.
-- **NoMount (`v22`)** مدمج في الكيرنل مع تجاوز مباشر (`Direct Bypass`) لـ UIDs المضافة في Hideapps SU.
-- **Hideapps SU (ABI v3):**
-  - 12 طبقة عزل مع بروفايلات جاهزة (`BANKING`, `GAMING`, `LIGHT`, `CUSTOM`) ومرافق إخفاء (`Companion Cloak`) ومسارات مخصصة (`Custom Paths`) وكاشف ذكي (`Smart Detector`).
-  - حماية أسماء الملفات والمسارات على مستوى `VFS / FUSE` (`fs/namei.c`, `fs/readdir.c`) لإخفاء مجلدات `Android/{data,obb,media}/<pkg>` والمسارات الحساسة مثل `/sdcard/MT2` عن التطبيقات المعزولة.
-  - توحيد هوية الكيرنل `5.15.207-Obsidian` بين `uname()` و`/proc/version` وتنظيف `version`، وإخفاء `TracerPid` لعمليات المراقبة المعزولة، ومزامنة `selinux_kernel_status_page` (`sequence=2`, `policyload=1`) مع رفض سياقات KSU لثبات فحص SELinux.
-
-#### 4. الذاكرة، الملفات، الشبكة، والعتاد
-- **الذاكرة:** `ZRAM` (`lz4` + `ZRAM_ENTROPY`) مع تحسين قفل الـ slot، محرك ضغط خلفي `kcompressd v0.5`، دعم `MGLRU` و`PSI`، وإصلاحات استقرار `BPF JIT/hashtab` وتوافق `Binder` و`F2FS`/`EXT4`/`EROFS`/`FUSE` لأندرويد 13–17.
-- **الشاشة:** تعتيم **WLED5 Anti-Flicker DC Dimming + CABC Lock** عبر `/sys/devices/platform/anti_flicker/` مع تعويض بصري عبر SDE DSPP PCC يعمل بتناغم مع **KCAL** (`/sys/devices/platform/kcal_ctrl.0/`) والوضع الليلي.
-- **الشحن والعتاد:** شحن مباشر (**Hardware Bypass Charging**) عبر `BYPASS_VOTER` لتغذية الهاتف مباشرة من الشاحن وتقليل حرارة البطارية أثناء اللعب، مع تحسينات الاهتزاز (`aw8624`)، الـ NFC (`SNxxx`)، والصوت وتقليل رسائل السجل غير الضرورية في `dmesg`.
-
-### طريقة التثبيت والاستخدام
-1. حمّل ملف الفلاشر `Obsidian-AI-KazeSU-miatoll-*.zip` من [صفحة إصدارات الكيرنل](https://github.com/FinalEditing/kernel_xiaomi_sm6250/releases).
-2. حمّل تطبيق **KazeSU Manager** الموقّع من [صفحة إصدارات KazeSU](https://github.com/FinalEditing/KazeSU/releases) (يجب استخدام النسخة الموقّعة بمفتاح Obsidian `0x33f` ليعمل الروت والتواصل مع الكيرنل).
-3. فلّش ملف الكيرنل من الريكفري (TWRP / OrangeFox) ثم أعد التشغيل وثبّت تطبيق المدير (ويمكنك اختيارياً تثبيت [Obsidian Studio](https://github.com/AbdoAhmedElbanaa/ObsidianStudio)).
+| البند | التفاصيل |
+| :--- | :--- |
+| **المعالج / المنصة** | Qualcomm SM6250 / QTI `atoll` (`CONFIG_ARCH_ATOLL=y`, `CONFIG_ARCH_SDMMAGPIE=y`) |
+| **الأجهزة المدعومة (`miatoll`)** | Redmi Note 9 Pro (`joyeuse`) · Redmi Note 9S (`curtana`) · Redmi Note 9 Pro Max (`excalibur`) · POCO M2 Pro (`gram`) |
+| **إصدارات أندرويد** | أندرويد 11 إلى 17 (`supported.versions=11-17` في `AnyKernel3`؛ وتطبيق KazeSU Manager يدعم `minSdk 24` حتى `targetSdk 37`) |
+| **نواة الأساس** | Linux `4.14.357` (`CONFIG_LOCALVERSION="-Obsidian-v1"`) |
+| **هوية النواة الموحدة** | `5.15.207-Obsidian` عبر `CONFIG_FAKE_UNAME_5_15=y` (متطابقة تمامًا بين `uname()` و`/proc/version` وخصائص النظام `os.version`) |
+| **سلسلة البناء والتحسين** | LLVM 20 Clang (`clang-r547379` / Neutron Clang) مع `ThinLTO` و`LLVM Polly` وتجريد الكود الميت وتقنية `RELR` |
 
 ---
 
-### Credits
-- Linux `4.14` CAF / Xiaomi `sm6250` contributors
-- [KazeSU](https://github.com/FinalEditing/KazeSU) & [KernelSU](https://github.com/tiann/KernelSU)
-- [SUSFS for KernelSU](https://gitlab.com/simonpunk/susfs4ksu) & [NoMount](https://github.com/maxsteeel/nomount)
-- [osm0sis AnyKernel3](https://github.com/osm0sis/AnyKernel3)
+### ٢. المميزات الكاملة للنواة
+
+#### أ. التحسينات الأمنية والمعمارية (Compiler & Security Hardening)
+- مترجمة بـ **Clang ThinLTO + LLVM Polly + `-O3`/Performance** مع `CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y` و`CONFIG_JUMP_LABEL=y`.
+- تفعيل طبقات الحماية: `Shadow Call Stack`، `CONFIG_CC_STACKPROTECTOR_STRONG=y`، عشوائية وتقوية قوائم `SLAB`، `SW_TTBR0_PAN`، `ARM64_SSBD`، ودعم `SECCOMP` الكامل.
+
+#### ب. محرك الذكاء Obsidian AI والجدولة ومحافظ المعالج
+- **محرك الذكاء داخل النواة (`CONFIG_OBSIDIAN_AI_ENGINE=y`):** يصنف أحمال التشغيل لحظيًا عبر المسار `/sys/kernel/obsidian_ai/`:
+  - عقد قابلة للتعديل: `enabled`، `mode`، `sample_interval_ms`، `hysteresis_ms`، `override_class`، `weights`
+  - عقد قراءة ومتابعة: `features`، `state`، `stats`
+  - **معايرة مجسات الحرارة:** فصل مجسات حرارة الهيكل/البطارية (`quiet-therm-usr`, `sdm-skin-therm-usr`, `chg-skin-therm-usr`) عن مجسات المعالج والرسوميات (`cpu-1-0-usr`, `gpuss-0-usr`) لمنع الخنق الحراري الوهمي أثناء برودة الجهاز.
+- **١٤ حاكم تردد معالج مدمج (`schedutil` هو الافتراضي عند الإقلاع):**
+  - **حكام الجدولة:** `schedutil`، `gaming`، `devkit`، `schedhorizon`، `pixutil`، `schedsave`
+  - **الحكام التقليدية والاستطلاعية:** `performance`، `powersave`، `userspace`، `ondemand`، `conservative`، `interactive`، `elementalx`، `alucard`
+- **الجدولة وإدارة الطاقة:** `CONFIG_SCHED_CASS=y`، `CONFIG_SCHED_TUNE=y`، `UCLAMP`، `Energy Aware`، `CPUSET_ASSIST` لتوزيع المهام على الأنوية (`FG`, `BG`, `CAMERA`, `AUDIO_APP`, `SYSTEM_BG`, `RESTRICTED`)، والإبقاء على `CONFIG_MSM_PERFORMANCE=y` كمنظم حراري مع إبقاء `CPU_BOOST` و`SCHED_WALT` معطلين لتقليل الحرارة واستنزاف البطارية.
+
+#### ج. الذاكرة والضغط والتخزين وأنظمة الملفات
+- **ZRAM بضغط LZ4 + Entropy:** مع تحسين قفل الـ slot دون عمليات قراءة/تعديل/كتابة ذرية مكلفة، وإصلاح حدود `LZ4 HC`.
+- **`kcompressd v0.5`:** خيط ضغط خلفي غير متزامن لصفحات الـ swap (`/proc/sys/vm/kcompressd`).
+- **إدارة الذاكرة:** تضمين `MGLRU` (`CONFIG_LRU_GEN=y` للتفعيل الاختياري)، `PSI`، موازنة استعادة الذاكرة `BALANCE_ANON_FILE_RECLAIM`، تحسينات `OPLUS_MM_HACKS`، وتحديثات واستقرار لأنظمة `EXT4` و`F2FS` و`EROFS` و`FUSE` و`Binder` و`CFQ Group I/O` والتشفير المضمن `Inline Encryption`.
+
+#### د. الشاشة والشحن والصوت والعتاد
+- **تعتيم DC المضاد للوميض وقفل CABC (`WLED5 Anti-Flicker`):** تحكم عبر `/sys/devices/platform/anti_flicker` (`mode`, `dc`, `threshold`, `status`) لمنع وميض الإضاءة المنخفضة وتعويض السطوع عبر مصفوفة `DSPP PCC` بدقة 10-bit بالتكامل مع `KCAL` والإضاءة الليلية.
+- **معايرة الألوان `KCAL` (`CONFIG_DRM_MSM_KCAL_CTRL=y`):** مع تنظيف مسجلات `PA HSIC` تلقائيًا عند التعطيل.
+- **الشحن المباشر عتاديًا (`Hardware Bypass Charging`):** عبر `BYPASS_VOTER` في `smb5-lib.c` لإيقاف شحن البطارية وتمرير الطاقة مباشرةً من الشاحن للنظام (`USBIN -> VPH_PWR`) مع إتاحة تعديل `constant_charge_current_max`.
+- **تحسينات العتاد وتقليل ضجيج السجلات:** دعم `aw8624` للاهتزاز مع استقرار إعادة الضبط، ودعم `NFC_NQ` / `SNxxx HAL & GPIO`، وتقليل رسائل التشخيص المتكررة غير الضارة في `ds28e16` و`qg-soc` و`qpnp-qg` و`q6afe`.
+
+#### هـ. الشبكة وBPF والتحديثات الأمنية
+- دعم `eBPF` و`BPF JIT` مع إصلاحات استقرار الـ `hashtab`، وتحكم `fq_codel` و`HTB` و`Netfilter/nftables`، ووحدتي `tcp_bic.ko` و`tcp_htcp.ko` بجانب `cubic` الافتراضي، وتحديثات أمنية من `CIP` لـ `USB` و`HID` و`Bluetooth`.
+
+#### و. منظومة الروت KazeSU والعزل والخصوصية
+- **KazeSU (`CONFIG_KSU_MANUAL_HOOK=y` + `STEALTH` + UAPI 7):** يعتمد خطافات يدوية صريحة دون `KPROBES`، ومرتبط حصريًا بتوقيع تطبيق `KazeSU Manager` (`com.kazesu.manager`, حجم الشهادة `0x33f`, بصمة SHA-256: `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`).
+- **إضافة `SUSFS v2.4.0`:** تفعيل جميع خيارات SUSFS الإحدى عشر في النواة.
+- **`NoMount` (`CONFIG_NOMOUNT=y`):** إعادة توجيه مسارات VFS مدمجة داخل النواة.
+- **`Native 4.14 ARM64 KPM` (`CONFIG_KPM=y`):** دعم وحدات النواة مع إخفاء رموزها من `kallsyms`.
+- **منظومة `Hideapps SU` (ABI v3) وتقوية العزل:**
+  - ١٢ طبقة عزل لكل تطبيق وملفات تعريف جاهزة (`Banking` / `Gaming` / `Light` / `Custom`)، مسارات مخصصة، `Companion Cloak`، ربط مباشر مع `NoMount`، والكاشف الذكي والفحص المباشر داخل المدير.
+  - عزل أسماء المجلدات والمسارات عبر `VFS` و`FUSE/SDCardFS` (`Android/{data,obb,media}/<pkg>` ومسارات الذاكرة الخارجية مثل `/sdcard/MT2`).
+  - إخفاء حالة `SELinux` المعدّلة ومزامنة عدادات سياسة SELinux (`sequence` و`policyload` مع `avd.seqno`).
+  - إخفاء `TracerPid` في `/proc/<pid>/status` للتطبيقات المعزولة، وتوحيد `uname`/`/proc/version`، وتحسين `resetprop` في `ksud`.
+
+---
+
+### ٣. التثبيت والتوافق مع المدير
+
+1. نزّل أحدث نسخة نواة `Obsidian-AI-KazeSU-miatoll-*.zip` من [**صفحة إصدارات النواة**](https://github.com/FinalEditing/kernel_xiaomi_sm6250/releases/latest).
+2. نزّل وثبّت **تطبيق KazeSU Manager المتوافق** (`KazeSU_*_arm64-v8a-release.apk` أو `universal-release.apk`) من [**صفحة إصدارات KazeSU**](https://github.com/FinalEditing/KazeSU/releases/latest).
+   - **تنبيه مهم:** لن تمنح النواة صلاحيات المدير إلا للنسخة الموقّعة بشهادة Obsidian المعتمدة (`0x33f` / `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`).
+3. ثبّت ملف الـ zip من خلال ريكفري مخصص لأجهزة `miatoll` (يقوم `AnyKernel3` تلقائيًا بأخذ نسخة احتياطية من `boot` و`dtbo` في `/sdcard/` قبل التفليش).
+
+---
+
+### ٤. البناء من المصدر
+
+```bash
+git clone https://github.com/FinalEditing/kernel_xiaomi_sm6250.git -b kazesu
+cd kernel_xiaomi_sm6250
+./build.sh
+```
+
+- تتوفر رقعة Linux 4.14 المجمعة لجميع ميزات KazeSU وKPM وSUSFS وHideapps SU وSELinux في [`scripts/kazesu-4.14.patch`](scripts/kazesu-4.14.patch).

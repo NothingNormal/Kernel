@@ -386,7 +386,7 @@ index fa13bed0..1d65758d 100644
      mutex_unlock(&extension_mutex);
 diff --git a/kernel/extension/hideapps.c b/kernel/extension/hideapps.c
 new file mode 100644
-index 00000000..18e4984d
+index 00000000..df28b715
 --- /dev/null
 +++ b/kernel/extension/hideapps.c
 @@ -0,0 +1,2841 @@
@@ -461,7 +461,7 @@ index 00000000..18e4984d
 +#define KSU_HIDEAPPS_MAX_IO_BUF (128U * 1024U)
 +#define KSU_HIDEAPPS_APPID_COUNT (LAST_APPLICATION_UID - FIRST_APPLICATION_UID + 1)
 +#define KSU_HIDEAPPS_MAX_MGR_PKGS 32U
-+#define KSU_HIDEAPPS_MAX_CLOAK_PKGS 32U
++#define KSU_HIDEAPPS_MAX_CLOAK_PKGS 64U
 +#define KSU_HIDEAPPS_MAX_CUSTOM_PATHS 64U
 +#define KSU_HIDEAPPS_CUSTOM_PATH_LEN 256U
 +#define KSU_HIDEAPPS_DATA_PATH_LEN 384U

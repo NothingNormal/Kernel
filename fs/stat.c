@@ -20,6 +20,7 @@
 #ifdef CONFIG_KSU_SUSFS
 #include <linux/susfs_def.h>
 #endif
+#include <linux/ksu_hideapps.h>
 
 #include <linux/uaccess.h>
 #include <asm/unistd.h>
@@ -70,21 +71,38 @@ void generic_fillattr(struct inode *inode, struct kstat *stat)
 }
 EXPORT_SYMBOL(generic_fillattr);
 
-/**
- * vfs_getattr_nosec - getattr without security checks
- * @path: file to get attributes from
- * @stat: structure to return attributes in
- * @request_mask: STATX_xxx flags indicating what the caller wants
- * @query_flags: Query mode (KSTAT_QUERY_FLAGS)
- *
- * Get attributes without calling security_inode_getattr.
- *
- * Currently the only caller other than vfs_getattr is internal to the
- * filehandle lookup code, which uses only the inode number and returns no
- * attributes to any user.  Any other code probably wants vfs_getattr.
- */
-int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
-		      u32 request_mask, unsigned int query_flags)
+#ifdef CONFIG_KSU
+static inline void ksu_normalize_tmp_kstat(const struct path *path,
+					   struct kstat *stat)
+{
+	char buf[64];
+	char *resolved;
+
+	if (likely(!S_ISDIR(stat->mode) || stat->ino < 10000))
+		return;
+	if (likely(path->dentry->d_name.len != 3 ||
+		   memcmp(path->dentry->d_name.name, "tmp", 3) != 0))
+		return;
+	if (likely(!path->dentry->d_parent ||
+		   path->dentry->d_parent->d_name.len != 5 ||
+		   memcmp(path->dentry->d_parent->d_name.name, "local", 5) != 0))
+		return;
+	if (!ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE))
+		return;
+
+	resolved = d_path(path, buf, sizeof(buf));
+	if (!IS_ERR(resolved) && strcmp(resolved, "/data/local/tmp") == 0)
+		stat->ino = 128;
+}
+#else
+static inline void ksu_normalize_tmp_kstat(const struct path *path,
+					   struct kstat *stat)
+{
+}
+#endif
+
+static int vfs_getattr_nosec_raw(const struct path *path, struct kstat *stat,
+				 u32 request_mask, unsigned int query_flags)
 {
 	struct inode *inode = d_backing_inode(path->dentry);
 
@@ -145,6 +163,29 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
 
 	generic_fillattr(inode, stat);
 	return 0;
+}
+
+/**
+ * vfs_getattr_nosec - getattr without security checks
+ * @path: file to get attributes from
+ * @stat: structure to return attributes in
+ * @request_mask: STATX_xxx flags indicating what the caller wants
+ * @query_flags: Query mode (KSTAT_QUERY_FLAGS)
+ *
+ * Get attributes without calling security_inode_getattr.
+ *
+ * Currently the only caller other than vfs_getattr is internal to the
+ * filehandle lookup code, which uses only the inode number and returns no
+ * attributes to any user.  Any other code probably wants vfs_getattr.
+ */
+int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
+		      u32 request_mask, unsigned int query_flags)
+{
+	int err = vfs_getattr_nosec_raw(path, stat, request_mask, query_flags);
+
+	if (!err)
+		ksu_normalize_tmp_kstat(path, stat);
+	return err;
 }
 EXPORT_SYMBOL(vfs_getattr_nosec);
 
