@@ -248,6 +248,70 @@ config CPU_FREQ_GOV_INTERACTIVE
 
 	  For details, take a look at linux/Documentation/cpu-freq.
 
+config CPU_FREQ_GOV_GAMING
+	bool "'gaming' cpufreq policy governor"
+	depends on CPU_FREQ && SMP
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  'gaming' - Scheduler-driven low-latency governor tuned for gaming
+	  frame-time stability with configurable hispeed jump, active floor
+	  frequency, utilization margin, frame hold, and instant boost.
+
+config CPU_FREQ_GOV_DEVKIT
+	bool "'devkit' cpufreq policy governor"
+	depends on CPU_FREQ && SMP
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  'devkit' - Scheduler-driven governor tuned for compiling, scripting,
+	  and sustained heavy workloads using EMA utilization smoothing, a
+	  thermally sustainable cruising frequency, and delayed turbo gating.
+
+config CPU_FREQ_GOV_SCHEDHORIZON
+	bool "'schedhorizon' cpufreq policy governor"
+	depends on CPU_FREQ && SMP
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  'schedhorizon' - Multi-step scheduler-driven governor balancing
+	  daily smoothness and power via an efficient frequency plateau and
+	  hispeed jump parameters.
+
+config CPU_FREQ_GOV_PIXUTIL
+	bool "'pixutil' cpufreq policy governor"
+	depends on CPU_FREQ && SMP
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  'pixutil' - Responsive scheduler-driven UI governor featuring
+	  configurable hispeed jump, utilization margin, and RT boost control.
+
+config CPU_FREQ_GOV_SCHEDSAVE
+	bool "'schedsave' cpufreq policy governor"
+	depends on CPU_FREQ && SMP
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  'schedsave' - Battery-focused scheduler-driven governor with a soft
+	  frequency ceiling and overload escape threshold to avoid UI lag.
+
+config CPU_FREQ_GOV_ELEMENTALX
+	tristate "'elementalx' cpufreq policy governor"
+	depends on CPU_FREQ
+	select CPU_FREQ_GOV_COMMON
+	help
+	  'elementalx' - Dynamic polling governor with burst boost (gboost),
+	  active floor frequency, and powersave scaling bias.
+
+config CPU_FREQ_GOV_ALUCARD
+	tristate "'alucard' cpufreq policy governor"
+	depends on CPU_FREQ
+	select CPU_FREQ_GOV_COMMON
+	help
+	  'alucard' - Step-based polling governor with independent load
+	  thresholds and pump steps below and above freq_responsiveness.
+
 	  If in doubt, say N.
 
 comment "CPU frequency scaling drivers"
