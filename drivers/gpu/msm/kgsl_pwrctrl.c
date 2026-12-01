@@ -22,6 +22,7 @@
 #include <linux/msm_adreno_devfreq.h>
 #include <linux/of_device.h>
 #include <linux/thermal.h>
+#include <linux/obsidian_ai.h>
 
 #include "kgsl.h"
 #include "kgsl_pwrscale.h"
@@ -1596,6 +1597,17 @@ void kgsl_pwrctrl_busy_time(struct kgsl_device *device, u64 time, u64 busy)
 	stats->busy = 0;
 
 	trace_kgsl_gpubusy(device, stats->busy_old, stats->total_old);
+#ifdef CONFIG_OBSIDIAN_AI_ENGINE
+	if (stats->total_old) {
+		unsigned int oai_busy = (unsigned int)((stats->busy_old * 100) /
+						       stats->total_old);
+		unsigned int oai_lvl = device->pwrctrl.active_pwrlevel;
+		unsigned int oai_mhz = (oai_lvl < KGSL_MAX_PWRLEVELS) ?
+			(device->pwrctrl.pwrlevels[oai_lvl].gpu_freq / 1000000) : 0;
+
+		obsidian_ai_report_gpu(oai_busy, oai_mhz);
+	}
+#endif
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_busy_time);
 

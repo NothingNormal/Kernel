@@ -314,6 +314,16 @@ config CPU_FREQ_GOV_ALUCARD
 
 	  If in doubt, say N.
 
+config OBSIDIAN_AI_ENGINE
+	bool "Obsidian AI real-time workload classifier and telemetry bridge"
+	depends on CPU_FREQ && SMP
+	default y
+	help
+	  In-kernel fixed-point (Q10) workload classifier combining PELT/RT
+	  utilization, Adreno KGSL GPU busy rate, hardware touch rate, PSI
+	  pressure stalls, and thermal slope (dT/dt) under /sys/kernel/obsidian_ai/.
+	  Auto-suspends on display powerdown for zero deep-sleep drain.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT
