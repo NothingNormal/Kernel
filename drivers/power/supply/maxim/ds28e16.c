@@ -253,7 +253,7 @@ short Read_RomID(unsigned char *RomID)
 	}
 
 	if ((ow_reset()) != 0) {
-		ds_err("Read_RomID: Failed to reset ds28e16!\n");
+		ds_dbg("Read_RomID: Failed to reset ds28e16!\n");
 		ow_reset();
 		return ERROR_NO_DEVICE;
 	}
@@ -335,7 +335,7 @@ unsigned char *read_buf, int *read_len, int write_len)
 	ds_dbg("DS28E16_standard_cmd_flow start\n");
 
 	if ((ow_reset()) != 0) {
-		ds_err("Failed to reset ds28e16!\n");
+		ds_dbg("Failed to reset ds28e16!\n");
 		ow_reset();
 		/* Callers test this return value as a boolean. */
 		return DS_FALSE;

@@ -247,8 +247,12 @@ static int aw8624_i2c_write(struct aw8624 *aw8624,
 		ret =
 		    i2c_smbus_write_byte_data(aw8624->i2c, reg_addr, reg_data);
 		if (ret < 0) {
-			pr_err("%s: i2c_write cnt=%d error=%d\n", __func__, cnt,
-			       ret);
+			if (cnt + 1 >= AW_I2C_RETRIES)
+				pr_err("%s: i2c_write cnt=%d error=%d\n",
+				       __func__, cnt, ret);
+			else
+				pr_debug("%s: i2c_write cnt=%d error=%d\n",
+					 __func__, cnt, ret);
 		} else {
 			break;
 		}
@@ -268,8 +272,12 @@ static int aw8624_i2c_read(struct aw8624 *aw8624,
 	while (cnt < AW_I2C_RETRIES) {
 		ret = i2c_smbus_read_byte_data(aw8624->i2c, reg_addr);
 		if (ret < 0) {
-			pr_err("%s: i2c_read cnt=%d error=%d\n", __func__, cnt,
-			       ret);
+			if (cnt + 1 >= AW_I2C_RETRIES)
+				pr_err("%s: i2c_read cnt=%d error=%d\n",
+				       __func__, cnt, ret);
+			else
+				pr_debug("%s: i2c_read cnt=%d error=%d\n",
+					 __func__, cnt, ret);
 		} else {
 			*reg_data = ret;
 			break;
@@ -723,7 +731,7 @@ static int aw8624_haptic_stop_delay(struct aw8624 *aw8624)
 		if (cnt < 99)
 			msleep(2);
 	}
-	pr_err("%s do not enter standby automatically\n", __func__);
+	pr_debug("%s do not enter standby automatically\n", __func__);
 
 	return -ETIMEDOUT;
 }
@@ -3310,6 +3318,7 @@ static int aw8624_hw_reset(struct aw8624 *aw8624)
 	rc = select_pin_ctl(aw8624, "aw8624_reset_reset");
 	msleep(5);
 	rc = select_pin_ctl(aw8624, "aw8624_reset_active");
+	msleep(12);
 #endif
 	if (!aw8624->enable_pin_control) {
 		if (aw8624 && gpio_is_valid(aw8624->reset_gpio)) {
@@ -3318,7 +3327,7 @@ static int aw8624_hw_reset(struct aw8624 *aw8624)
 			msleep(5);
 			gpio_set_value_cansleep(aw8624->reset_gpio, 1);
 			VIB_DEBUG("pull up1");
-			msleep(5);
+			msleep(12);
 		} else {
 			dev_err(aw8624->dev, "%s:  failed\n", __func__);
 		}
@@ -4482,7 +4491,7 @@ static void aw8624_recover_work(struct work_struct *work)
 	attempt = atomic_inc_return(&aw8624->recover_attempts);
 	aw8624->recover_after = jiffies + msecs_to_jiffies(
 		aw8624_recover_delay_ms(attempt));
-	dev_warn(aw8624->dev,
+	dev_info(aw8624->dev,
 		 "%s: rebuilding haptic controller (attempt %u)\n",
 		 __func__, attempt);
 
