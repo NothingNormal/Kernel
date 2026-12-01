@@ -3645,7 +3645,7 @@ struct dentry *proc_pid_lookup(struct inode *dir, struct dentry * dentry, unsign
 		goto out;
 
 	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
-	    ksu_hideapps_is_manager_or_ksu_task(task)) {
+	    ksu_hideapps_is_target_task_hidden_for_current(task)) {
 		put_task_struct(task);
 		goto out;
 	}
@@ -3735,7 +3735,7 @@ int proc_pid_readdir(struct file *file, struct dir_context *ctx)
 		if (!has_pid_permissions(ns, iter.task, HIDEPID_INVISIBLE))
 			continue;
 		if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
-		    ksu_hideapps_is_manager_or_ksu_task(iter.task))
+		    ksu_hideapps_is_target_task_hidden_for_current(iter.task))
 			continue;
 
 		len = snprintf(name, sizeof(name), "%d", iter.tgid);

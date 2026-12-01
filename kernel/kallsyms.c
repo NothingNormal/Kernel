@@ -23,6 +23,7 @@
 #include <linux/slab.h>
 #include <linux/filter.h>
 #include <linux/compiler.h>
+#include <linux/ksu_hideapps.h>
 #ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
 #include <linux/susfs_def.h>
 #endif // #ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
@@ -616,10 +617,21 @@ static int s_show(struct seq_file *m, void *p)
 			   type, iter->name, iter->module_name);
 	} else
 #ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+	{
+		if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_KALLSYMS_UNAME_HIDE) &&
+		    (!strncmp(iter->name, "ksu_", 4) || !strncmp(iter->name, "__ksu_", 6) ||
+		     !strncmp(iter->name, "susfs_", 6) || !strncmp(iter->name, "kazesu", 6) ||
+		     !strncmp(iter->name, "kernelsu", 8) || !strncmp(iter->name, "kpm_", 4) ||
+		     !strncmp(iter->name, "hideapp", 7)))
+			return 0;
 		seq_printf(m, "%pK %c %s\n", (void *)iter->value,
 			   iter->type, iter->name);
+	}
 #else
 	{
+		if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_KALLSYMS_UNAME_HIDE) &&
+		    (!strncmp(iter->name, "kazesu", 6) || !strncmp(iter->name, "hideapp", 7)))
+			return 0;
 		if (susfs_starts_with(iter->name, "ksu_") ||
 			susfs_starts_with(iter->name, "__ksu_") ||
 			susfs_starts_with(iter->name, "susfs_") ||
@@ -681,6 +693,9 @@ static inline int kallsyms_for_perf(void)
  */
 bool kallsyms_show_value(const struct cred *cred)
 {
+	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_KALLSYMS_UNAME_HIDE))
+		return false;
+
 	switch (kptr_restrict) {
 	case 0:
 		if (kallsyms_for_perf())

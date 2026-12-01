@@ -349,23 +349,39 @@ static inline bool is_i_uid_not_allowed(uid_t i_uid) {
 /* - Please note that path inside /sdcard will be still visible to MediaProvider module,
  *   since the uid of path like /sdcard/TWRP will be the uid of your MediaProvider module.
  */
+static inline bool ksu_hideapp_flags_match(unsigned long *flags)
+{
+	if (unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, flags) &&
+		     ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE)))
+		return true;
+	if (unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_CUSTOM_PATH, flags) &&
+		     ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_CUSTOM_VFS_PATHS)))
+		return true;
+	if (unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_CLOAK_PATH, flags) &&
+		     ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_COMPANION_CLOAK)))
+		return true;
+	return false;
+}
+
 static bool ksu_hideapp_is_inode_hidden(struct inode *inode)
 {
 	struct fuse_inode *fi;
 
 	if (!inode || !inode->i_mapping)
 		return false;
-	if (!ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE))
+	if (!ksu_hideapps_is_current_hidden(0))
 		return false;
+	if (unlikely(ksu_hideapp_flags_match(&inode->i_mapping->flags) &&
+		     is_i_uid_not_allowed(inode->i_uid.val)))
+		return true;
 	if (inode->i_sb && inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		fi = get_fuse_inode(inode);
 		if (!fi || !fi->inode.i_mapping)
 			return false;
-		return unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &fi->inode.i_mapping->flags) &&
+		return unlikely(ksu_hideapp_flags_match(&fi->inode.i_mapping->flags) &&
 				is_i_uid_not_allowed(fi->inode.i_uid.val));
 	}
-	return unlikely(test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &inode->i_mapping->flags) &&
-			is_i_uid_not_allowed(inode->i_uid.val));
+	return false;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)

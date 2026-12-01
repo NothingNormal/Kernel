@@ -20,6 +20,7 @@
 #include <linux/uaccess.h>
 #include <linux/mm_inline.h>
 #include <linux/ctype.h>
+#include <linux/ksu_hideapps.h>
 #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
 #include <linux/susfs_def.h>
 #endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
@@ -458,6 +459,65 @@ extern struct srcu_struct susfs_srcu_open_redirect;
 extern int susfs_open_redirect_spoof_show_map_vma_srcu(struct inode *inode, unsigned long *out_ino, dev_t *out_dev, char **out_spoofed_name);
 #endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 
+#ifdef CONFIG_KSU
+#ifndef AS_FLAGS_KSU_HIDEAPP_PATH
+#define AS_FLAGS_KSU_HIDEAPP_PATH 40
+#endif
+#ifndef AS_FLAGS_KSU_HIDEAPP_CUSTOM_PATH
+#define AS_FLAGS_KSU_HIDEAPP_CUSTOM_PATH 41
+#endif
+#ifndef AS_FLAGS_KSU_HIDEAPP_CLOAK_PATH
+#define AS_FLAGS_KSU_HIDEAPP_CLOAK_PATH 42
+#endif
+
+static noinline bool ksu_hideapp_match_vma_file(struct file *file)
+{
+	struct inode *inode;
+	char buf[192];
+	char *p;
+
+	if (!file)
+		return false;
+
+	inode = file_inode(file);
+	if (inode && inode->i_mapping) {
+		if (test_bit(AS_FLAGS_KSU_HIDEAPP_PATH, &inode->i_mapping->flags))
+			return true;
+		if (test_bit(AS_FLAGS_KSU_HIDEAPP_CLOAK_PATH, &inode->i_mapping->flags) &&
+		    ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_COMPANION_CLOAK))
+			return true;
+		if (test_bit(AS_FLAGS_KSU_HIDEAPP_CUSTOM_PATH, &inode->i_mapping->flags) &&
+		    ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_CUSTOM_VFS_PATHS))
+			return true;
+	}
+
+	p = dentry_path_raw(file->f_path.dentry, buf, sizeof(buf));
+	if (!IS_ERR(p)) {
+		if (strstr(p, "/data/adb/") || strstr(p, "kazezygisk") ||
+		    strstr(p, "nyazygisk") || strstr(p, "jit-zygisk") ||
+		    strstr(p, "libzygisk") || strstr(p, "lsposed") ||
+		    strstr(p, "libriru") || strstr(p, "kazesu"))
+			return true;
+	}
+
+	return false;
+}
+
+static inline bool ksu_hideapp_is_file_vma_hidden(struct file *file)
+{
+	if (!file)
+		return false;
+	if (!ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_MAPS_SANITIZE))
+		return false;
+	return ksu_hideapp_match_vma_file(file);
+}
+#else
+static inline bool ksu_hideapp_is_file_vma_hidden(struct file *file)
+{
+	return false;
+}
+#endif
+
 static void
 show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 {
@@ -496,6 +556,8 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 		if (SUSFS_IS_INODE_SUS_MAP(inode))
 			return;
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		if (ksu_hideapp_is_file_vma_hidden(file))
+			return;
 		dev = inode->i_sb->s_dev;
 		ino = inode->i_ino;
 		pgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;
@@ -1018,6 +1080,11 @@ static int show_smap(struct seq_file *m, void *v, int is_pid)
 		goto bypass_orig_flow;
 	}
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	if (ksu_hideapp_is_file_vma_hidden(vma->vm_file)) {
+		if (!rollup_mode)
+			return 0;
+		goto ksu_hideapp_skip_smap;
+	}
 
 #ifdef CONFIG_SHMEM
 	/* In case of smaps_rollup, reset the value from previous vma */
@@ -1049,6 +1116,7 @@ static int show_smap(struct seq_file *m, void *v, int is_pid)
 #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 bypass_orig_flow:
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ksu_hideapp_skip_smap:
 
 	if (!rollup_mode) {
 		show_map_vma(m, vma, is_pid);
@@ -1803,6 +1871,8 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 		unsigned long end;
 #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 		struct vm_area_struct *vma;
+#elif defined(CONFIG_KSU)
+		struct vm_area_struct *vma;
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 
 		pm.pos = 0;
@@ -1815,11 +1885,16 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 		vma = find_vma(mm, start_vaddr);
 		if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
 			goto bypass_orig_flow;
+#elif defined(CONFIG_KSU)
+		vma = find_vma(mm, start_vaddr);
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		if (vma && ksu_hideapp_is_file_vma_hidden(vma->vm_file))
+			goto ksu_hideapp_skip_pagemap;
 		ret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);
 #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 bypass_orig_flow:
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ksu_hideapp_skip_pagemap:
 		up_read(&mm->mmap_sem);
 		start_vaddr = end;
 

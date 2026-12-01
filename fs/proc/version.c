@@ -3,11 +3,32 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/proc_fs.h>
+#include <linux/rwsem.h>
 #include <linux/seq_file.h>
+#include <linux/string.h>
 #include <linux/utsname.h>
+#include <linux/ksu_hideapps.h>
 
 static int version_proc_show(struct seq_file *m, void *v)
 {
+	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_KALLSYMS_UNAME_HIDE)) {
+		char sys[__NEW_UTS_LEN + 1];
+		char rel[__NEW_UTS_LEN + 1];
+		char ver[__NEW_UTS_LEN + 1];
+
+		down_read(&uts_sem);
+		strscpy(sys, utsname()->sysname, sizeof(sys));
+		strscpy(rel, utsname()->release, sizeof(rel));
+		strscpy(ver, utsname()->version, sizeof(ver));
+		up_read(&uts_sem);
+
+		ksu_hideapps_sanitize_uts(rel, sizeof(rel), ver, sizeof(ver));
+		seq_printf(m,
+			"%s version %s (build-user@build-host) (Android clang version 18.0.0) %s\n",
+			sys, rel, ver);
+		return 0;
+	}
+
 	seq_printf(m, linux_proc_banner,
 		utsname()->sysname,
 		utsname()->release,

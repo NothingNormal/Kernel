@@ -245,7 +245,7 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
 				goto out_unlock;
 #endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 			if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
-			    ksu_hideapps_is_manager_uid(uid.val))
+			    ksu_hideapps_is_target_uid_hidden_for_current(uid.val))
 				goto out_unlock;
 			user = find_user(uid);
 			if (!user)
@@ -320,7 +320,7 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
 				goto out_unlock;
 #endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 			if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
-			    ksu_hideapps_is_manager_uid(uid.val))
+			    ksu_hideapps_is_target_uid_hidden_for_current(uid.val))
 				goto out_unlock;
 			user = find_user(uid);
 			if (!user)
@@ -1250,6 +1250,8 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 				 current->comm, current->pid);
 		}
 	}
+	ksu_hideapps_sanitize_uts(tmp.release, sizeof(tmp.release),
+				  tmp.version, sizeof(tmp.version));
 	up_read(&uts_sem);
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
 		return -EFAULT;
@@ -1274,6 +1276,8 @@ SYSCALL_DEFINE1(uname, struct old_utsname __user *, name)
 
 	down_read(&uts_sem);
 	memcpy(&tmp, utsname(), sizeof(tmp));
+	ksu_hideapps_sanitize_uts(tmp.release, sizeof(tmp.release),
+				  tmp.version, sizeof(tmp.version));
 	up_read(&uts_sem);
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
 		return -EFAULT;

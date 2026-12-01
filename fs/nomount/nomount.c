@@ -5,6 +5,7 @@
 #include <linux/cred.h>
 #include <linux/xattr.h>
 #include <linux/module.h>
+#include <linux/ksu_hideapps.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -13,6 +14,9 @@ static bool nm_block_isolated_uids = false;
 static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
 {
     struct nm_uid_array *arr;
+
+    if (unlikely(ksu_hideapps_is_uid_hidden_with_flag(target_uid, KSU_HIDEAPP_FLAG_NOMOUNT_BYPASS)))
+        return true;
 
     if (unlikely(READ_ONCE(nm_block_isolated_uids))) {
         uid_t app_id = target_uid % 100000U;
