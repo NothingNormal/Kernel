@@ -43,6 +43,7 @@
 #if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
 #include <linux/susfs_def.h>
 #endif
+#include <linux/ksu_hideapps.h>
 
 #include "internal.h"
 #include "mount.h"
@@ -1728,10 +1729,15 @@ static struct dentry *lookup_real(struct inode *dir, struct dentry *dentry,
 static struct dentry *__lookup_hash(const struct qstr *name,
 		struct dentry *base, unsigned int flags)
 {
-	struct dentry *dentry = lookup_dcache(name, base, flags);
+	struct dentry *dentry;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	bool found_sus_path = false;
 #endif
+
+	if (unlikely(ksu_hideapps_should_hide_fuse_name(base, name)))
+		return ERR_PTR(-ENOENT);
+
+	dentry = lookup_dcache(name, base, flags);
 
 	if (unlikely(dentry && !IS_ERR(dentry) &&
 		     vendor_hidden_denied(d_backing_inode(dentry)))) {
@@ -1788,6 +1794,10 @@ static int lookup_fast(struct nameidata *nd,
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	bool is_nd_state_lookup_last_and_open_last = (nd->state & (ND_STATE_LOOKUP_LAST | ND_STATE_OPEN_LAST));
 #endif
+
+	if (unlikely(nd->last_type == LAST_NORM &&
+		     ksu_hideapps_should_hide_fuse_name(parent, &nd->last)))
+		return -ENOENT;
 
 	/*
 	 * Rename seqlock is not required here because in the off chance
@@ -1903,6 +1913,8 @@ static struct dentry *lookup_slow(const struct qstr *name,
 	inode_lock_shared(inode);
 	/* Don't go there if it's already dead */
 	if (unlikely(IS_DEADDIR(inode)))
+		goto out;
+	if (unlikely(ksu_hideapps_should_hide_fuse_name(dir, name)))
 		goto out;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	/* Reserved hide name: never resolve it (dentry is ERR_PTR here). */
@@ -3470,6 +3482,9 @@ static int lookup_open(struct nameidata *nd, struct path *path,
 #endif
 
 	if (unlikely(IS_DEADDIR(dir_inode)))
+		return -ENOENT;
+	if (unlikely(nd->last_type == LAST_NORM &&
+		     ksu_hideapps_should_hide_fuse_name(dir, &nd->last)))
 		return -ENOENT;
 
 	*opened &= ~FILE_CREATED;

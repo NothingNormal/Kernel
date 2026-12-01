@@ -91,6 +91,7 @@
 #include <linux/string_helpers.h>
 #include <linux/user_namespace.h>
 #include <linux/fs_struct.h>
+#include <linux/ksu_hideapps.h>
 
 #include <asm/pgtable.h>
 #include <asm/processor.h>
@@ -171,8 +172,13 @@ static inline void task_state(struct seq_file *m, struct pid_namespace *ns,
 		task_tgid_nr_ns(rcu_dereference(p->real_parent), ns) : 0;
 
 	tracer = ptrace_parent(p);
-	if (tracer)
-		tpid = task_pid_nr_ns(tracer, ns);
+	if (tracer) {
+		if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_PROC_UID_HIDE) &&
+		    ksu_hideapps_is_target_task_hidden_for_current(tracer))
+			tpid = 0;
+		else
+			tpid = task_pid_nr_ns(tracer, ns);
+	}
 
 	tgid = task_tgid_nr_ns(p, ns);
 	ngid = task_numa_group_id(p);

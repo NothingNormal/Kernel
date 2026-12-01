@@ -386,10 +386,10 @@ index fa13bed0..1d65758d 100644
      mutex_unlock(&extension_mutex);
 diff --git a/kernel/extension/hideapps.c b/kernel/extension/hideapps.c
 new file mode 100644
-index 00000000..d2b5fb55
+index 00000000..18e4984d
 --- /dev/null
 +++ b/kernel/extension/hideapps.c
-@@ -0,0 +1,2487 @@
+@@ -0,0 +1,2841 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Hideapps SU extension (ABI v3 / Storage v2).
@@ -410,6 +410,7 @@ index 00000000..d2b5fb55
 +#include <linux/bitmap.h>
 +#include <linux/cred.h>
 +#include <linux/ctype.h>
++#include <linux/dcache.h>
 +#include <linux/errno.h>
 +#include <linux/fcntl.h>
 +#include <linux/file.h>
@@ -417,6 +418,7 @@ index 00000000..d2b5fb55
 +#include <linux/jump_label.h>
 +#include <linux/kernel.h>
 +#include <linux/list.h>
++#include <linux/magic.h>
 +#include <linux/mm.h>
 +#include <linux/mutex.h>
 +#include <linux/namei.h>
@@ -547,6 +549,17 @@ index 00000000..d2b5fb55
 +    uid_t appids[KSU_HIDEAPPS_MAX_CLOAK_PKGS];
 +};
 +
++struct ksu_hideapp_fuse_rules {
++    struct rcu_head rcu;
++    struct work_struct free_work;
++    u32 mgr_count;
++    char mgr_pkgs[KSU_HIDEAPPS_MAX_MGR_PKGS][KSU_MAX_PACKAGE_NAME];
++    u32 cloak_count;
++    char cloak_pkgs[KSU_HIDEAPPS_MAX_CLOAK_PKGS][KSU_MAX_PACKAGE_NAME];
++    u32 tail_count;
++    char tails[KSU_HIDEAPPS_MAX_CUSTOM_PATHS][KSU_HIDEAPPS_CUSTOM_PATH_LEN];
++};
++
 +static DEFINE_STATIC_KEY_FALSE(ksu_hideapps_active_key);
 +static DEFINE_MUTEX(ksu_hideapps_mutex);
 +static DEFINE_MUTEX(ksu_hideapps_mgr_pkg_mutex);
@@ -565,6 +578,7 @@ index 00000000..d2b5fb55
 +static struct ksu_hideapp_bitmap __rcu *ksu_hideapps_bitmap;
 +static struct ksu_hideapp_mgr_uids __rcu *ksu_hideapps_mgr_uids;
 +static struct ksu_hideapp_cloak_uids __rcu *ksu_hideapps_cloak_uids;
++static struct ksu_hideapp_fuse_rules __rcu *ksu_hideapps_fuse_rules;
 +
 +static char ksu_hideapps_mgr_pkgs[KSU_HIDEAPPS_MAX_MGR_PKGS][KSU_MAX_PACKAGE_NAME];
 +static u32 ksu_hideapps_mgr_pkg_count;
@@ -701,6 +715,21 @@ index 00000000..d2b5fb55
 +    }
 +}
 +
++static void ksu_hideapps_fuse_vfree_work_fn(struct work_struct *work)
++{
++    struct ksu_hideapp_fuse_rules *fr = container_of(work, struct ksu_hideapp_fuse_rules, free_work);
++
++    kvfree(fr);
++}
++
++static void ksu_hideapps_fuse_rcu_free(struct rcu_head *rcu)
++{
++    struct ksu_hideapp_fuse_rules *fr = container_of(rcu, struct ksu_hideapp_fuse_rules, rcu);
++
++    INIT_WORK(&fr->free_work, ksu_hideapps_fuse_vfree_work_fn);
++    schedule_work(&fr->free_work);
++}
++
 +/* -------------------------------------------------------------------------
 + * Lockless RCU Hot-Path Queries
 + * ------------------------------------------------------------------------- */
@@ -834,7 +863,7 @@ index 00000000..d2b5fb55
 +    return !flag || ((eff & flag) == flag);
 +}
 +
-+bool ksu_hideapps_is_current_hidden(u32 flag)
++static bool ksu_hideapps_current_eff_flags(u32 *out_eff)
 +{
 +    uid_t uid;
 +    bool hidden = false;
@@ -845,15 +874,27 @@ index 00000000..d2b5fb55
 +
 +    uid = current_uid().val;
 +    eff = ksu_hideapps_get_uid_effective_flags_rcu(uid, &hidden, NULL);
-+    if (hidden)
-+        return !flag || ((eff & flag) == flag);
++    if (hidden) {
++        *out_eff = eff;
++        return true;
++    }
 +
 +    if (unlikely(test_thread_flag(TIF_KSU_HIDEAPP))) {
-+        u32 gflags = READ_ONCE(ksu_hideapps_flags);
-+        return !flag || ((gflags & flag) == flag);
++        *out_eff = READ_ONCE(ksu_hideapps_flags);
++        return true;
 +    }
 +
 +    return false;
++}
++
++bool ksu_hideapps_is_current_hidden(u32 flag)
++{
++    u32 eff = 0;
++
++    if (!ksu_hideapps_current_eff_flags(&eff))
++        return false;
++
++    return !flag || ((eff & flag) == flag);
 +}
 +
 +bool ksu_hideapps_is_manager_or_ksu_task(struct task_struct *task)
@@ -886,11 +927,20 @@ index 00000000..d2b5fb55
 +    return false;
 +}
 +
++static bool ksu_hideapps_is_zygisk_monitor_comm(const char *comm)
++{
++    return !strncmp(comm, "kazezygisk", 10) ||
++           !strncmp(comm, "zygisk", 6) ||
++           !strncmp(comm, "nyazygisk", 9);
++}
++
 +bool ksu_hideapps_is_target_task_hidden_for_current(struct task_struct *task)
 +{
 +    const struct cred *cred;
 +    uid_t uid;
 +    bool ksu_dom;
++    bool zygisk_mon;
++    char tcomm[TASK_COMM_LEN];
 +
 +    if (!task)
 +        return false;
@@ -899,9 +949,11 @@ index 00000000..d2b5fb55
 +    cred = __task_cred(task);
 +    uid = cred->uid.val;
 +    ksu_dom = is_task_ksu_domain(cred);
++    strscpy(tcomm, task->comm, sizeof(tcomm));
 +    rcu_read_unlock();
 +
-+    if (ksu_dom || ksu_hideapps_is_manager_uid(uid))
++    zygisk_mon = (uid == 0) && ksu_hideapps_is_zygisk_monitor_comm(tcomm);
++    if (ksu_dom || zygisk_mon || ksu_hideapps_is_manager_uid(uid))
 +        return true;
 +    if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_COMPANION_CLOAK) &&
 +        ksu_hideapps_is_cloak_uid(uid))
@@ -911,27 +963,286 @@ index 00000000..d2b5fb55
 +
 +void ksu_hideapps_sanitize_uts(char *release, size_t rlen, char *version, size_t vlen)
 +{
-+    char *dash;
++    (void)release;
++    (void)rlen;
 +
 +    if (!ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_KALLSYMS_UNAME_HIDE))
 +        return;
 +
-+    if (release && rlen > 1) {
-+        release[rlen - 1] = '\0';
-+        dash = strchr(release, '-');
-+        if (dash) {
-+            size_t base_len = (size_t)(dash - release);
-+            const char *clean_suffix =
-+                !strncmp(release, "5.15.", 5) ? "-android13-8-00000" : "-perf";
-+            if (base_len + strlen(clean_suffix) < rlen)
-+                strscpy(dash, clean_suffix, rlen - base_len);
-+            else
-+                *dash = '\0';
++    /* Keep release identical to zygote's System.getProperty("os.version");
++     * only sanitize build version metadata (#1 SMP PREEMPT).
++     */
++    if (version && vlen > 1)
++        strscpy(version, "#1 SMP PREEMPT", vlen);
++}
++
++#ifndef SDCARDFS_SUPER_MAGIC
++#define SDCARDFS_SUPER_MAGIC 0xb550ca10U
++#endif
++
++static bool ksu_hideapps_is_digits_qstr(const struct qstr *q)
++{
++    unsigned int i;
++
++    if (!q || !q->name || q->len == 0 || q->len > 5)
++        return false;
++    for (i = 0; i < q->len; i++) {
++        if (!isdigit((unsigned char)q->name[i]))
++            return false;
++    }
++    return true;
++}
++
++static bool ksu_hideapps_qstr_eq_ci(const struct qstr *q, const char *s, size_t slen)
++{
++    return q && q->name && q->len == slen && !strncasecmp(q->name, s, slen);
++}
++
++static const char *ksu_hideapps_skip_digits_slash(const char *p)
++{
++    const char *start = p;
++
++    while (*p && isdigit((unsigned char)*p))
++        p++;
++    if (p == start || (p - start) > 5 || *p != '/')
++        return NULL;
++    return p + 1;
++}
++
++static bool ksu_hideapps_extract_storage_tail(const char *path, char *out, size_t out_sz)
++{
++    const char *p = path;
++    size_t len;
++
++    if (!p || !out || out_sz < 2)
++        return false;
++
++    if (!strncmp(p, "/sdcard/", 8)) {
++        p += 8;
++    } else if (!strncmp(p, "/storage/emulated/", 18)) {
++        p = ksu_hideapps_skip_digits_slash(p + 18);
++    } else if (!strncmp(p, "/data/media/", 12)) {
++        p = ksu_hideapps_skip_digits_slash(p + 12);
++    } else if (!strncmp(p, "/mnt/user/", 10)) {
++        p = ksu_hideapps_skip_digits_slash(p + 10);
++        if (p && !strncmp(p, "emulated/", 9))
++            p = ksu_hideapps_skip_digits_slash(p + 9);
++        else
++            p = NULL;
++    } else if (!strncmp(p, "/mnt/pass_through/", 18)) {
++        p = ksu_hideapps_skip_digits_slash(p + 18);
++        if (p && !strncmp(p, "emulated/", 9))
++            p = ksu_hideapps_skip_digits_slash(p + 9);
++        else
++            p = NULL;
++    } else {
++        return false;
++    }
++
++    if (!p)
++        return false;
++    while (*p == '/')
++        p++;
++    if (!*p)
++        return false;
++
++    strscpy(out, p, out_sz);
++    len = strlen(out);
++    while (len > 0 && out[len - 1] == '/')
++        out[--len] = '\0';
++    return len > 0;
++}
++
++static bool ksu_hideapps_is_fuse_storage_root(struct dentry *cur)
++{
++    struct dentry *parent;
++
++    if (!cur)
++        return false;
++    if (IS_ROOT(cur))
++        return true;
++
++    parent = READ_ONCE(cur->d_parent);
++    if (ksu_hideapps_is_digits_qstr(&cur->d_name)) {
++        if (!parent || IS_ROOT(parent))
++            return true;
++        if (ksu_hideapps_qstr_eq_ci(&parent->d_name, "emulated", 8) ||
++            ksu_hideapps_qstr_eq_ci(&parent->d_name, "media", 5))
++            return true;
++    }
++
++    return ksu_hideapps_qstr_eq_ci(&cur->d_name, "primary", 7) ||
++           ksu_hideapps_qstr_eq_ci(&cur->d_name, "self", 4);
++}
++
++static bool ksu_hideapps_match_tail_backward(const char *tail, struct dentry *parent,
++                                           const struct qstr *name)
++{
++    const char *slash = strrchr(tail, '/');
++    const char *leaf = slash ? slash + 1 : tail;
++    struct dentry *cur = parent;
++    int depth = 0;
++
++    if (!ksu_hideapps_qstr_eq_ci(name, leaf, strlen(leaf)))
++        return false;
++
++    while (slash) {
++        const char *seg = slash;
++        size_t seg_len;
++
++        if (++depth > 8 || !cur || IS_ROOT(cur))
++            return false;
++        while (seg > tail && seg[-1] != '/')
++            seg--;
++        seg_len = (size_t)(slash - seg);
++        if (seg_len == 0 || !ksu_hideapps_qstr_eq_ci(&cur->d_name, seg, seg_len))
++            return false;
++
++        cur = READ_ONCE(cur->d_parent);
++        slash = (seg > tail) ? (seg - 1) : NULL;
++    }
++
++    return ksu_hideapps_is_fuse_storage_root(cur);
++}
++
++static bool ksu_hideapps_is_android_pkg_dir(struct dentry *parent)
++{
++    struct dentry *grand;
++    const char *pname;
++    unsigned int plen;
++
++    if (!parent || IS_ROOT(parent))
++        return false;
++
++    pname = parent->d_name.name;
++    plen = parent->d_name.len;
++    if (!((plen == 4 && !strncasecmp(pname, "data", 4)) ||
++          (plen == 3 && !strncasecmp(pname, "obb", 3)) ||
++          (plen == 5 && !strncasecmp(pname, "media", 5))))
++        return false;
++
++    grand = READ_ONCE(parent->d_parent);
++    if (!grand || IS_ROOT(grand))
++        return false;
++
++    return ksu_hideapps_qstr_eq_ci(&grand->d_name, "Android", 7);
++}
++
++bool ksu_hideapps_should_hide_fuse_name(struct dentry *parent, const struct qstr *name)
++{
++    struct ksu_hideapp_fuse_rules *fr;
++    bool is_android_dir;
++    bool is_ext_fs;
++    u32 eff = 0;
++    u32 i;
++    bool match = false;
++
++    if (!static_branch_unlikely(&ksu_hideapps_active_key) || !parent || !name || !name->name ||
++        !name->len || name->len >= KSU_HIDEAPPS_CUSTOM_PATH_LEN)
++        return false;
++
++    is_ext_fs = parent->d_sb && (parent->d_sb->s_magic == FUSE_SUPER_MAGIC ||
++                                 parent->d_sb->s_magic == SDCARDFS_SUPER_MAGIC);
++    is_android_dir = ksu_hideapps_is_android_pkg_dir(parent);
++    if (!is_android_dir && !is_ext_fs)
++        return false;
++
++    if (!ksu_hideapps_current_eff_flags(&eff))
++        return false;
++
++    if (!(eff & (KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE | KSU_HIDEAPP_FLAG_COMPANION_CLOAK |
++                 KSU_HIDEAPP_FLAG_CUSTOM_VFS_PATHS)))
++        return false;
++
++    rcu_read_lock();
++    fr = rcu_dereference(ksu_hideapps_fuse_rules);
++    if (!fr)
++        goto out_unlock;
++
++    if (is_android_dir) {
++        if (eff & KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE) {
++            for (i = 0; i < fr->mgr_count; i++) {
++                if (ksu_hideapps_qstr_eq_ci(name, fr->mgr_pkgs[i], strlen(fr->mgr_pkgs[i]))) {
++                    match = true;
++                    goto out_unlock;
++                }
++            }
++        }
++        if (eff & KSU_HIDEAPP_FLAG_COMPANION_CLOAK) {
++            for (i = 0; i < fr->cloak_count; i++) {
++                if (ksu_hideapps_qstr_eq_ci(name, fr->cloak_pkgs[i], strlen(fr->cloak_pkgs[i]))) {
++                    match = true;
++                    goto out_unlock;
++                }
++            }
 +        }
 +    }
 +
-+    if (version && vlen > 1)
-+        strscpy(version, "#1 SMP PREEMPT", vlen);
++    if (is_ext_fs && (eff & KSU_HIDEAPP_FLAG_CUSTOM_VFS_PATHS)) {
++        for (i = 0; i < fr->tail_count; i++) {
++            if (ksu_hideapps_match_tail_backward(fr->tails[i], parent, name)) {
++                match = true;
++                goto out_unlock;
++            }
++        }
++    }
++
++out_unlock:
++    rcu_read_unlock();
++    return match;
++}
++
++static void ksu_hideapps_publish_fuse_rules_locked(void)
++{
++    struct ksu_hideapp_fuse_rules *new_fr, *old_fr;
++    struct ksu_hideapp_cloak_pkg *cloak;
++    struct ksu_hideapp_custom_path *cp;
++    char tail[KSU_HIDEAPPS_CUSTOM_PATH_LEN];
++    u32 i;
++
++    new_fr = kvzalloc(sizeof(*new_fr), GFP_KERNEL);
++    if (!new_fr)
++        return;
++
++    mutex_lock(&ksu_hideapps_mgr_pkg_mutex);
++    new_fr->mgr_count = min_t(u32, ksu_hideapps_mgr_pkg_count, KSU_HIDEAPPS_MAX_MGR_PKGS);
++    if (new_fr->mgr_count > 0) {
++        memcpy(new_fr->mgr_pkgs, ksu_hideapps_mgr_pkgs,
++               new_fr->mgr_count * sizeof(new_fr->mgr_pkgs[0]));
++    } else {
++        strscpy(new_fr->mgr_pkgs[0], KSU_PACKAGE_NAME, KSU_MAX_PACKAGE_NAME);
++        new_fr->mgr_count = 1;
++    }
++    mutex_unlock(&ksu_hideapps_mgr_pkg_mutex);
++
++    list_for_each_entry (cloak, &ksu_hideapps_cloak_pkgs, list) {
++        if (new_fr->cloak_count >= KSU_HIDEAPPS_MAX_CLOAK_PKGS)
++            break;
++        strscpy(new_fr->cloak_pkgs[new_fr->cloak_count++], cloak->package, KSU_MAX_PACKAGE_NAME);
++    }
++
++    list_for_each_entry (cp, &ksu_hideapps_custom_paths, list) {
++        bool dup = false;
++
++        if (new_fr->tail_count >= KSU_HIDEAPPS_MAX_CUSTOM_PATHS)
++            break;
++        if (!ksu_hideapps_extract_storage_tail(cp->path, tail, sizeof(tail)))
++            continue;
++        for (i = 0; i < new_fr->tail_count; i++) {
++            if (!strcasecmp(new_fr->tails[i], tail)) {
++                dup = true;
++                break;
++            }
++        }
++        if (!dup)
++            strscpy(new_fr->tails[new_fr->tail_count++], tail, KSU_HIDEAPPS_CUSTOM_PATH_LEN);
++    }
++
++    old_fr = rcu_dereference_protected(ksu_hideapps_fuse_rules,
++                                       lockdep_is_held(&ksu_hideapps_mutex));
++    rcu_assign_pointer(ksu_hideapps_fuse_rules, new_fr);
++    if (old_fr)
++        call_rcu(&old_fr->rcu, ksu_hideapps_fuse_rcu_free);
 +}
 +
 +/* -------------------------------------------------------------------------
@@ -1007,6 +1318,7 @@ index 00000000..d2b5fb55
 +    if (old_bm)
 +        call_rcu(&old_bm->rcu, ksu_hideapps_bitmap_rcu_free);
 +
++    ksu_hideapps_publish_fuse_rules_locked();
 +    ksu_hideapps_update_static_key_locked();
 +}
 +
@@ -1258,7 +1570,7 @@ index 00000000..d2b5fb55
 +    if (!pathname || !pathname[0])
 +        return false;
 +
-+    if (kern_path(pathname, 0, &path))
++    if (kern_path(pathname, LOOKUP_FOLLOW, &path))
 +        return false;
 +
 +    inode = d_backing_inode(path.dentry);
@@ -1280,7 +1592,7 @@ index 00000000..d2b5fb55
 +        return;
 +
 +    saved = override_creds(ksu_cred);
-+    if (!kern_path(pathname, 0, &path)) {
++    if (!kern_path(pathname, LOOKUP_FOLLOW, &path)) {
 +        inode = d_backing_inode(path.dentry);
 +        if (inode && inode->i_mapping)
 +            clear_bit(bit, &inode->i_mapping->flags);
@@ -1473,12 +1785,34 @@ index 00000000..d2b5fb55
 +            snprintf(path_buf, sizeof(path_buf), "/data/media/%u/Android/obb/%s", uid_dir, pkg);
 +            if (ksu_hideapps_set_path_bit(path_buf, bit))
 +                (*marked_total)++;
++            snprintf(path_buf, sizeof(path_buf), "/data/media/%u/Android/media/%s", uid_dir, pkg);
++            if (ksu_hideapps_set_path_bit(path_buf, bit))
++                (*marked_total)++;
++            snprintf(path_buf, sizeof(path_buf), "/storage/emulated/%u/Android/data/%s", uid_dir,
++                     pkg);
++            if (ksu_hideapps_set_path_bit(path_buf, bit))
++                (*marked_total)++;
++            snprintf(path_buf, sizeof(path_buf), "/storage/emulated/%u/Android/obb/%s", uid_dir,
++                     pkg);
++            if (ksu_hideapps_set_path_bit(path_buf, bit))
++                (*marked_total)++;
++            snprintf(path_buf, sizeof(path_buf), "/storage/emulated/%u/Android/media/%s", uid_dir,
++                     pkg);
++            if (ksu_hideapps_set_path_bit(path_buf, bit))
++                (*marked_total)++;
++            snprintf(path_buf, sizeof(path_buf), "/mnt/user/%u/emulated/%u/Android/data/%s",
++                     uid_dir, uid_dir, pkg);
++            if (ksu_hideapps_set_path_bit(path_buf, bit))
++                (*marked_total)++;
 +        }
 +
 +        snprintf(path_buf, sizeof(path_buf), "/sdcard/Android/data/%s", pkg);
 +        if (ksu_hideapps_set_path_bit(path_buf, bit))
 +            (*marked_total)++;
 +        snprintf(path_buf, sizeof(path_buf), "/sdcard/Android/obb/%s", pkg);
++        if (ksu_hideapps_set_path_bit(path_buf, bit))
++            (*marked_total)++;
++        snprintf(path_buf, sizeof(path_buf), "/sdcard/Android/media/%s", pkg);
 +        if (ksu_hideapps_set_path_bit(path_buf, bit))
 +            (*marked_total)++;
 +    }
@@ -2347,6 +2681,8 @@ index 00000000..d2b5fb55
 +            return -EFAULT;
 +        mutex_lock(&ksu_hideapps_mutex);
 +        ret = ksu_hideapps_add_custom_path_locked(path);
++        if (!ret)
++            ksu_hideapps_publish_fuse_rules_locked();
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        if (!ret) {
 +            ksu_hideapps_schedule_persist();
@@ -2363,6 +2699,8 @@ index 00000000..d2b5fb55
 +            return -EFAULT;
 +        mutex_lock(&ksu_hideapps_mutex);
 +        ret = ksu_hideapps_del_custom_path_locked(path);
++        if (!ret)
++            ksu_hideapps_publish_fuse_rules_locked();
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        if (!ret)
 +            ksu_hideapps_schedule_persist();
@@ -2373,6 +2711,7 @@ index 00000000..d2b5fb55
 +        if (cmd->buf_size == 0 || !cmd->arg) {
 +            mutex_lock(&ksu_hideapps_mutex);
 +            ksu_hideapps_clear_custom_paths_locked();
++            ksu_hideapps_publish_fuse_rules_locked();
 +            mutex_unlock(&ksu_hideapps_mutex);
 +            ksu_hideapps_schedule_persist();
 +            return 0;
@@ -2408,6 +2747,7 @@ index 00000000..d2b5fb55
 +                ret = 0;
 +            }
 +        }
++        ksu_hideapps_publish_fuse_rules_locked();
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        kvfree(kbuf);
 +        ksu_hideapps_schedule_persist();
@@ -2418,6 +2758,7 @@ index 00000000..d2b5fb55
 +    case KSU_HIDEAPPS_SUBOP_CLEAR:
 +        mutex_lock(&ksu_hideapps_mutex);
 +        ksu_hideapps_clear_custom_paths_locked();
++        ksu_hideapps_publish_fuse_rules_locked();
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        ksu_hideapps_schedule_persist();
 +        return 0;
@@ -2501,8 +2842,10 @@ index 00000000..d2b5fb55
 +            return -EFAULT;
 +        mutex_lock(&ksu_hideapps_mutex);
 +        ret = ksu_hideapps_add_cloak_pkg_locked(pkg);
-+        if (!ret)
++        if (!ret) {
 +            ksu_hideapps_resolve_uids_locked();
++            ksu_hideapps_publish_fuse_rules_locked();
++        }
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        if (!ret) {
 +            ksu_hideapps_schedule_persist();
@@ -2519,8 +2862,10 @@ index 00000000..d2b5fb55
 +            return -EFAULT;
 +        mutex_lock(&ksu_hideapps_mutex);
 +        ret = ksu_hideapps_del_cloak_pkg_locked(pkg);
-+        if (!ret)
++        if (!ret) {
 +            ksu_hideapps_resolve_uids_locked();
++            ksu_hideapps_publish_fuse_rules_locked();
++        }
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        if (!ret)
 +            ksu_hideapps_schedule_persist();
@@ -2532,6 +2877,7 @@ index 00000000..d2b5fb55
 +            mutex_lock(&ksu_hideapps_mutex);
 +            ksu_hideapps_clear_cloak_pkgs_locked();
 +            ksu_hideapps_resolve_uids_locked();
++            ksu_hideapps_publish_fuse_rules_locked();
 +            mutex_unlock(&ksu_hideapps_mutex);
 +            ksu_hideapps_schedule_persist();
 +            return 0;
@@ -2568,6 +2914,7 @@ index 00000000..d2b5fb55
 +            }
 +        }
 +        ksu_hideapps_resolve_uids_locked();
++        ksu_hideapps_publish_fuse_rules_locked();
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        kvfree(kbuf);
 +        ksu_hideapps_schedule_persist();
@@ -2579,6 +2926,7 @@ index 00000000..d2b5fb55
 +        mutex_lock(&ksu_hideapps_mutex);
 +        ksu_hideapps_clear_cloak_pkgs_locked();
 +        ksu_hideapps_resolve_uids_locked();
++        ksu_hideapps_publish_fuse_rules_locked();
 +        mutex_unlock(&ksu_hideapps_mutex);
 +        ksu_hideapps_schedule_persist();
 +        return 0;
@@ -2847,6 +3195,7 @@ index 00000000..d2b5fb55
 +    struct ksu_hideapp_bitmap *old_bm;
 +    struct ksu_hideapp_mgr_uids *old_mgrs;
 +    struct ksu_hideapp_cloak_uids *old_cloaks;
++    struct ksu_hideapp_fuse_rules *old_fuse;
 +
 +    cancel_work_sync(&ksu_hideapps_vfs_work);
 +    cancel_work_sync(&ksu_hideapps_persist_work);
@@ -2862,6 +3211,9 @@ index 00000000..d2b5fb55
 +    old_cloaks = rcu_dereference_protected(ksu_hideapps_cloak_uids,
 +                                           lockdep_is_held(&ksu_hideapps_mutex));
 +    rcu_assign_pointer(ksu_hideapps_cloak_uids, NULL);
++    old_fuse = rcu_dereference_protected(ksu_hideapps_fuse_rules,
++                                         lockdep_is_held(&ksu_hideapps_mutex));
++    rcu_assign_pointer(ksu_hideapps_fuse_rules, NULL);
 +    mutex_unlock(&ksu_hideapps_mutex);
 +
 +    mutex_lock(&ksu_hideapps_mgr_pkg_mutex);
@@ -2876,13 +3228,15 @@ index 00000000..d2b5fb55
 +        kfree_rcu(old_mgrs, rcu);
 +    if (old_cloaks)
 +        kfree_rcu(old_cloaks, rcu);
++    if (old_fuse)
++        call_rcu(&old_fuse->rcu, ksu_hideapps_fuse_rcu_free);
 +}
 diff --git a/kernel/extension/hideapps.h b/kernel/extension/hideapps.h
 new file mode 100644
-index 00000000..09f97e78
+index 00000000..4ff6f803
 --- /dev/null
 +++ b/kernel/extension/hideapps.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __KSU_H_EXTENSION_HIDEAPPS
 +#define __KSU_H_EXTENSION_HIDEAPPS
@@ -2894,6 +3248,8 @@ index 00000000..09f97e78
 +#include "extension.h"
 +#include "uapi/extension.h"
 +
++struct dentry;
++struct qstr;
 +struct task_struct;
 +
 +/* Fast, lockless RCU hot-path queries (safe in atomic / tasklist_lock contexts). */
@@ -2905,6 +3261,7 @@ index 00000000..09f97e78
 +bool ksu_hideapps_is_target_uid_hidden_for_current(uid_t uid);
 +bool ksu_hideapps_is_target_task_hidden_for_current(struct task_struct *task);
 +void ksu_hideapps_sanitize_uts(char *release, size_t rlen, char *version, size_t vlen);
++bool ksu_hideapps_should_hide_fuse_name(struct dentry *parent, const struct qstr *name);
 +
 +/* Lifecycle & throne/boot integration */
 +void ksu_hideapps_load(void);
@@ -7323,7 +7680,7 @@ index 45f0fbcb..feacb37c 100644
                           "proc_mounts_operations");
      if (ret)
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 010894e7..10946dd2 100644
+index 010894e7..d93cefb2 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -1574,15 +1574,233 @@ allow:
@@ -7369,9 +7726,9 @@ index 010894e7..10946dd2 100644
 +        if (page) {
 +            status = page_address(page);
 +            status->version = SELINUX_KERNEL_STATUS_VERSION;
-+            status->sequence = 0;
++            status->sequence = 2;
 +            status->enforcing = 1;
-+            status->policyload = 0;
++            status->policyload = 1;
 +            status->deny_unknown = !security_get_allow_unknown(&selinux_state);
 +            smp_wmb();
 +            WRITE_ONCE(ksu_selinux_fake_status_page, page);

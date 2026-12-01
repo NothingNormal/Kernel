@@ -3326,7 +3326,7 @@ static int selinux_inode_setxattr(struct dentry *dentry, const char *name,
 	if (rc)
 		return rc;
 
-	if (ksu_selinux_hide_should_mask_current()) {
+	{
 		struct selinux_state *eff_state =
 			ksu_selinux_hide_get_effective_state(&selinux_state);
 
@@ -3340,7 +3340,8 @@ static int selinux_inode_setxattr(struct dentry *dentry, const char *name,
 							     value, size,
 							     &newsid,
 							     GFP_KERNEL);
-		} else if (ksu_selinux_hide_is_ctx_hidden((const char *)value,
+		} else if (ksu_selinux_hide_should_mask_current() &&
+			   ksu_selinux_hide_is_ctx_hidden((const char *)value,
 							  size)) {
 			rc = -EINVAL;
 		} else {
@@ -3348,9 +3349,6 @@ static int selinux_inode_setxattr(struct dentry *dentry, const char *name,
 						     size, &newsid,
 						     GFP_KERNEL);
 		}
-	} else {
-		rc = security_context_to_sid(&selinux_state, value, size, &newsid,
-					     GFP_KERNEL);
 	}
 	if (rc == -EINVAL) {
 		if (!has_cap_mac_admin(true)) {
@@ -6252,7 +6250,7 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
 			str[size-1] = 0;
 			size--;
 		}
-		if (ksu_selinux_hide_should_mask_current()) {
+		{
 			struct selinux_state *eff_state =
 				ksu_selinux_hide_get_effective_state(&selinux_state);
 
@@ -6267,7 +6265,8 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
 					error = security_context_to_sid(
 						&selinux_state, value, size,
 						&sid, GFP_KERNEL);
-			} else if (ksu_selinux_hide_is_ctx_hidden(
+			} else if (ksu_selinux_hide_should_mask_current() &&
+				   ksu_selinux_hide_is_ctx_hidden(
 					(const char *)value, size)) {
 				error = -EINVAL;
 			} else {
@@ -6276,10 +6275,6 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
 								&sid,
 								GFP_KERNEL);
 			}
-		} else {
-			error = security_context_to_sid(&selinux_state, value,
-							size, &sid,
-							GFP_KERNEL);
 		}
 		if (error == -EINVAL && !strcmp(name, "fscreate")) {
 			if (!has_cap_mac_admin(true)) {

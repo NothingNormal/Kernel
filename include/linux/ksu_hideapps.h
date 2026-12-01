@@ -5,8 +5,10 @@
 #include <linux/types.h>
 #include <linux/uidgid.h>
 
+struct dentry;
 struct inode;
 struct page;
+struct qstr;
 struct selinux_state;
 struct task_struct;
 
@@ -34,6 +36,7 @@ bool ksu_hideapps_is_target_uid_hidden_for_current(uid_t uid);
 bool ksu_hideapps_is_target_task_hidden_for_current(struct task_struct *task);
 void ksu_hideapps_sanitize_uts(char *release, size_t rlen, char *version, size_t vlen);
 void ksu_hideapps_refresh_vfs_marks(void);
+bool ksu_hideapps_should_hide_fuse_name(struct dentry *parent, const struct qstr *name);
 
 bool ksu_selinux_hide_is_enabled(void);
 bool ksu_selinux_hide_should_mask_current(void);
@@ -83,6 +86,11 @@ static inline void ksu_hideapps_sanitize_uts(char *release, size_t rlen, char *v
 
 static inline void ksu_hideapps_refresh_vfs_marks(void)
 {
+}
+
+static inline bool ksu_hideapps_should_hide_fuse_name(struct dentry *parent, const struct qstr *name)
+{
+	return false;
 }
 
 static inline bool ksu_selinux_hide_is_enabled(void)

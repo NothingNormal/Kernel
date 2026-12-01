@@ -22,6 +22,14 @@
 #include <linux/compat.h>
 
 #include <linux/uaccess.h>
+#include <linux/ksu_hideapps.h>
+
+static inline bool hideapps_skip_dirent(struct dentry *dir, const char *name, int namlen)
+{
+	struct qstr qname = QSTR_INIT(name, namlen);
+
+	return unlikely(namlen > 0 && ksu_hideapps_should_hide_fuse_name(dir, &qname));
+}
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 #include <linux/susfs_def.h>
@@ -125,6 +133,7 @@ struct old_linux_dirent {
 struct readdir_callback {
 	struct dir_context ctx;
 	struct old_linux_dirent __user * dirent;
+	struct dentry *dir;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	struct super_block *sb;
 #endif
@@ -147,6 +156,8 @@ static int fillonedir(struct dir_context *ctx, const char *name, int namlen,
 	buf->result = verify_dirent_name(name, namlen);
 	if (buf->result < 0)
 		return buf->result;
+	if (hideapps_skip_dirent(buf->dir, name, namlen))
+		return 0;
 	d_ino = ino;
 	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
 		buf->result = -EOVERFLOW;
@@ -199,6 +210,7 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 	if (!f.file)
 		return -EBADF;
 
+	buf.dir = f.file->f_path.dentry;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
@@ -241,6 +253,7 @@ struct getdents_callback {
 	struct dir_context ctx;
 	struct linux_dirent __user * current_dir;
 	struct linux_dirent __user * previous;
+	struct dentry *dir;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	struct super_block *sb;
 #endif
@@ -264,6 +277,8 @@ static int filldir(struct dir_context *ctx, const char *name, int namlen,
 	buf->error = verify_dirent_name(name, namlen);
 	if (unlikely(buf->error))
 		return buf->error;
+	if (hideapps_skip_dirent(buf->dir, name, namlen))
+		return 0;
 	buf->error = -EINVAL;	/* only used if we fail.. */
 	if (reclen > buf->count)
 		return -EINVAL;
@@ -335,6 +350,7 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
 	if (!f.file)
 		return -EBADF;
 
+	buf.dir = f.file->f_path.dentry;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
@@ -370,6 +386,7 @@ struct getdents_callback64 {
 	struct dir_context ctx;
 	struct linux_dirent64 __user * current_dir;
 	struct linux_dirent64 __user * previous;
+	struct dentry *dir;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	struct super_block *sb;
 #endif
@@ -392,6 +409,8 @@ static int filldir64(struct dir_context *ctx, const char *name, int namlen,
 	buf->error = verify_dirent_name(name, namlen);
 	if (unlikely(buf->error))
 		return buf->error;
+	if (hideapps_skip_dirent(buf->dir, name, namlen))
+		return 0;
 	buf->error = -EINVAL;	/* only used if we fail.. */
 	if (reclen > buf->count)
 		return -EINVAL;
@@ -460,6 +479,7 @@ SYSCALL_DEFINE3(getdents64, unsigned int, fd,
 	if (!f.file)
 		return -EBADF;
 
+	buf.dir = f.file->f_path.dentry;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
@@ -502,6 +522,7 @@ struct compat_old_linux_dirent {
 struct compat_readdir_callback {
 	struct dir_context ctx;
 	struct compat_old_linux_dirent __user *dirent;
+	struct dentry *dir;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	struct super_block *sb;
 	bool is_base_dentry_android_data_root_dir;
@@ -527,6 +548,8 @@ static int compat_fillonedir(struct dir_context *ctx, const char *name,
 	buf->result = verify_dirent_name(name, namlen);
 	if (buf->result < 0)
 		return buf->result;
+	if (hideapps_skip_dirent(buf->dir, name, namlen))
+		return 0;
 	d_ino = ino;
 	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
 		buf->result = -EOVERFLOW;
@@ -579,6 +602,7 @@ COMPAT_SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 	if (!f.file)
 		return -EBADF;
 
+	buf.dir = f.file->f_path.dentry;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
@@ -615,6 +639,7 @@ struct compat_getdents_callback {
 	struct dir_context ctx;
 	struct compat_linux_dirent __user *current_dir;
 	struct compat_linux_dirent __user *previous;
+	struct dentry *dir;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	struct super_block *sb;
 #endif
@@ -635,6 +660,8 @@ static int compat_filldir(struct dir_context *ctx, const char *name, int namlen,
 	struct inode *inode;
 #endif
 
+	if (hideapps_skip_dirent(buf->dir, name, namlen))
+		return 0;
 	buf->error = -EINVAL;	/* only used if we fail.. */
 	if (reclen > buf->count)
 		return -EINVAL;
@@ -706,6 +733,7 @@ COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,
 	if (!f.file)
 		return -EBADF;
 
+	buf.dir = f.file->f_path.dentry;
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);

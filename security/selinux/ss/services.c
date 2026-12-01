@@ -2220,6 +2220,8 @@ static void selinux_ksu_capture_stock_state(const struct selinux_state *src,
 	selinux_ksu_sanitize_stock_types(policydb);
 	selinux_mark_initialized(&ksu_stock_selinux_state);
 	(void)selinux_kernel_status_page(&ksu_stock_selinux_state);
+	selinux_status_update_policyload(&ksu_stock_selinux_state,
+					 ksu_stock_selinux_ss.latest_granting);
 	smp_store_release(&ksu_stock_state_ready, true);
 
 	pr_info("SELinux: KSU captured stock selinux_state (len=%zu, types=%u, allow_unknown=%u)\n",
