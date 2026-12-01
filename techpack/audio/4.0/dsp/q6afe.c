@@ -756,8 +756,13 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 					atomic_set(&this_afe.clk_status, payload[1]);
 				else
 					atomic_set(&this_afe.status, payload[1]);
-				pr_err("%s: cmd = 0x%x returned error = 0x%x\n",
-					__func__, payload[0], payload[1]);
+				if (payload[0] == AFE_PORT_CMD_SET_PARAM_V2 &&
+				    payload[1] == ADSP_EBADPARAM)
+					pr_debug("%s: cmd = 0x%x returned error = 0x%x\n",
+						__func__, payload[0], payload[1]);
+				else
+					pr_err("%s: cmd = 0x%x returned error = 0x%x\n",
+						__func__, payload[0], payload[1]);
 			}
 			switch (payload[0]) {
 			case AFE_PORT_CMD_SET_PARAM_V2:
@@ -1137,9 +1142,14 @@ static int afe_apr_send_pkt(void *data, wait_queue_head_t *wait)
 				trace_printk("%s: wait for ADSP response timed out\n",
 					__func__);
 			} else if (atomic_read(&this_afe.status) > 0) {
-				pr_err("%s: DSP returned error[%s]\n", __func__,
-					adsp_err_get_err_str(atomic_read(
-					&this_afe.status)));
+				if (atomic_read(&this_afe.status) == ADSP_EBADPARAM)
+					pr_debug("%s: DSP returned error[%s]\n", __func__,
+						adsp_err_get_err_str(atomic_read(
+						&this_afe.status)));
+				else
+					pr_err("%s: DSP returned error[%s]\n", __func__,
+						adsp_err_get_err_str(atomic_read(
+						&this_afe.status)));
 				ret = adsp_err_get_lnx_err_code(
 						atomic_read(&this_afe.status));
 			} else {
@@ -2320,7 +2330,7 @@ int afe_tas_smartamp_get_calib_data(uint32_t module_id, uint32_t param_id,
         pr_err("[TI-SmartPA:%s] Invalid module id 0x%x\n", __func__, module_id);
         goto fail_cmd;
     }
-    pr_err("[TI-SmartPA:%s] port = 0x%x\n", __func__, port);
+    pr_debug("[TI-SmartPA:%s] port = 0x%x\n", __func__, port);
 
     memset(&param_hdr, 0, sizeof(param_hdr));
     param_hdr.module_id = module_id;
@@ -2369,7 +2379,7 @@ int afe_tas_smartamp_set_calib_data(uint32_t module_id, uint32_t param_id,
         return ret;
     }
 
-    pr_err("[TI-SmartPA:%s] port = 0x%x\n", __func__, port);
+    pr_debug("[TI-SmartPA:%s] port = 0x%x\n", __func__, port);
     packed_param_size = sizeof(param_hdr) + length;
     packed_param_data = kzalloc(packed_param_size, GFP_KERNEL);
     if (!packed_param_data)
@@ -2589,8 +2599,12 @@ static int afe_send_port_topology_id(u16 port_id)
 					       q6audio_get_port_index(port_id),
 					       param_info, (u8 *) &topology);
 	if (ret) {
-		pr_err("%s: AFE set topology id enable for port 0x%x failed %d\n",
-			__func__, port_id, ret);
+		if (ret == -EINVAL)
+			pr_debug("%s: AFE set topology id enable for port 0x%x failed %d\n",
+				__func__, port_id, ret);
+		else
+			pr_err("%s: AFE set topology id enable for port 0x%x failed %d\n",
+				__func__, port_id, ret);
 		goto done;
 	}
 
@@ -2918,9 +2932,14 @@ static int send_afe_cal_type(int cal_index, int port_id)
 		goto unlock;
 	}
 	ret = afe_send_cal_block(port_id, cal_block);
-	if (ret < 0)
-		pr_err("%s: No cal sent for cal_index %d, port_id = 0x%x! ret %d\n",
-			__func__, cal_index, port_id, ret);
+	if (ret < 0) {
+		if (ret == -EINVAL)
+			pr_debug("%s: No cal sent for cal_index %d, port_id = 0x%x! ret %d\n",
+				__func__, cal_index, port_id, ret);
+		else
+			pr_err("%s: No cal sent for cal_index %d, port_id = 0x%x! ret %d\n",
+				__func__, cal_index, port_id, ret);
+	}
 
 	cal_utils_mark_cal_used(cal_block);
 

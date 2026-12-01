@@ -67,8 +67,10 @@ struct oai_features {
 	unsigned int psi_cpu;          /* 0..100 */
 	unsigned int psi_mem;          /* 0..100 */
 	unsigned int psi_io;           /* 0..100 */
-	int temp_soc_mc;               /* millidegree C */
-	int temp_bat_mc;               /* millidegree C */
+	int temp_soc_mc;               /* skin/chassis temp in millidegree C */
+	int temp_cpu_mc;               /* CPU die temp in millidegree C */
+	int temp_gpu_mc;               /* GPU die temp in millidegree C */
+	int temp_bat_mc;               /* battery temp in millidegree C */
 	int temp_slope_d10;            /* tenths of degC per minute */
 	unsigned int touch_rate;       /* touch events/sec */
 	bool screen_on;
@@ -96,6 +98,8 @@ struct oai_state {
 
 	/* Thermal probes & slope tracking */
 	struct thermal_zone_device *tz_soc;
+	struct thermal_zone_device *tz_cpu;
+	struct thermal_zone_device *tz_gpu;
 	struct thermal_zone_device *tz_bat;
 	int prev_soc_mc;
 	u64 prev_temp_ns;
@@ -141,18 +145,45 @@ EXPORT_SYMBOL_GPL(obsidian_ai_report_gpu);
 
 static void oai_probe_thermal_zones(struct oai_state *ai)
 {
-	static const char *const soc_names[] = {
-		"cpu-1-0-usr", "cpu-1-1-usr", "cpuss-0-usr",
-		"gpuss-0-usr", "quiet-therm-adc", "xo-therm-adc",
+	/* Chassis / skin comfort sensors first (accurate 30-46C envelope) */
+	static const char *const skin_names[] = {
+		"quiet-therm-usr", "sdm-skin-therm-usr", "chg-skin-therm-usr",
+		"quiet-therm-adc", "xo-therm-adc",
+	};
+	static const char *const cpu_names[] = {
+		"cpu-1-0-usr", "cpu-1-1-usr", "cpu-0-0-usr", "cpuss-0-usr",
+	};
+	static const char *const gpu_names[] = {
+		"gpuss-0-usr", "gpuss-1-usr", "gpuss-max-step",
 	};
 	int i;
 
 	if (!ai->tz_soc) {
-		for (i = 0; i < ARRAY_SIZE(soc_names); i++) {
+		for (i = 0; i < ARRAY_SIZE(skin_names); i++) {
 			struct thermal_zone_device *tz =
-				thermal_zone_get_zone_by_name(soc_names[i]);
+				thermal_zone_get_zone_by_name(skin_names[i]);
 			if (!IS_ERR_OR_NULL(tz)) {
 				ai->tz_soc = tz;
+				break;
+			}
+		}
+	}
+	if (!ai->tz_cpu) {
+		for (i = 0; i < ARRAY_SIZE(cpu_names); i++) {
+			struct thermal_zone_device *tz =
+				thermal_zone_get_zone_by_name(cpu_names[i]);
+			if (!IS_ERR_OR_NULL(tz)) {
+				ai->tz_cpu = tz;
+				break;
+			}
+		}
+	}
+	if (!ai->tz_gpu) {
+		for (i = 0; i < ARRAY_SIZE(gpu_names); i++) {
+			struct thermal_zone_device *tz =
+				thermal_zone_get_zone_by_name(gpu_names[i]);
+			if (!IS_ERR_OR_NULL(tz)) {
+				ai->tz_gpu = tz;
 				break;
 			}
 		}
@@ -255,6 +286,10 @@ static void oai_sample_features(struct oai_state *ai, u64 now_ns)
 	}
 	if (ai->tz_bat && thermal_zone_get_temp(ai->tz_bat, &temp_mc) == 0)
 		f->temp_bat_mc = temp_mc;
+	if (ai->tz_cpu && thermal_zone_get_temp(ai->tz_cpu, &temp_mc) == 0)
+		f->temp_cpu_mc = temp_mc;
+	if (ai->tz_gpu && thermal_zone_get_temp(ai->tz_gpu, &temp_mc) == 0)
+		f->temp_gpu_mc = temp_mc;
 
 	dt_ms = ai->last_sample_ns ? ((now_ns - ai->last_sample_ns) / 1000000ULL) :
 				     ai->sample_interval_ms;
@@ -278,6 +313,7 @@ static void oai_classify(struct oai_state *ai, u64 now_ns)
 	u64 t0 = ktime_get_ns();
 	int i, best = OAI_DAILY_SMOOTH;
 	int soc_c = f->temp_soc_mc / 1000;
+	int cpu_c = f->temp_cpu_mc / 1000;
 	int bat_c = f->temp_bat_mc / 1000;
 	int touch_clamped = min_t(int, (int)f->touch_rate, 60);
 	bool notify_change = false;
@@ -320,11 +356,13 @@ static void oai_classify(struct oai_state *ai, u64 now_ns)
 		+ (s64)(f->gpu_mhz >= 450 ? 140 : 0)
 		+ (s64)f->rt_ratio * 2;
 
-	/* 5. PREDICTIVE THERMAL GUARD (high temp OR rapid dT/dt slope) */
-	logits[OAI_THERMAL_GUARD] = -320
-		+ (s64)(soc_c > 48 ? (soc_c - 48) * 55 : 0)
-		+ (s64)(bat_c > 41 ? (bat_c - 41) * 90 : 0)
-		+ (s64)(f->temp_slope_d10 > 15 ? (f->temp_slope_d10 - 15) * 18 : 0);
+	/* 5. PREDICTIVE THERMAL GUARD (real skin/battery/die heat or rapid rise while warm) */
+	logits[OAI_THERMAL_GUARD] = -380
+		+ (s64)(soc_c > 45 ? (soc_c - 45) * 80 : 0)
+		+ (s64)(bat_c > 42 ? (bat_c - 42) * 100 : 0)
+		+ (s64)(cpu_c > 76 ? (cpu_c - 76) * 60 : 0)
+		+ (s64)((soc_c > 40 || bat_c > 39) && f->temp_slope_d10 > 20 ?
+			(f->temp_slope_d10 - 20) * 20 : 0);
 
 	for (i = 0; i < OAI_NR_CLASSES; i++)
 		logits[i] += ai->class_bias[i];
@@ -652,12 +690,13 @@ static ssize_t features_show(struct kobject *kobj, struct kobj_attribute *attr, 
 	return scnprintf(buf, PAGE_SIZE,
 		"little_load=%u\nbig_load=%u\nlittle_freq_pct=%u\nbig_freq_pct=%u\n"
 		"rt_ratio=%u\ngpu_busy=%u\ngpu_mhz=%u\npsi_cpu=%u\npsi_mem=%u\n"
-		"psi_io=%u\ntemp_soc_mc=%d\ntemp_bat_mc=%d\ntemp_slope_d10=%d\n"
-		"touch_rate=%u\nscreen_on=%u\n",
+		"psi_io=%u\ntemp_soc_mc=%d\ntemp_cpu_mc=%d\ntemp_gpu_mc=%d\n"
+		"temp_bat_mc=%d\ntemp_slope_d10=%d\ntouch_rate=%u\nscreen_on=%u\n",
 		f.little_load, f.big_load, f.little_freq_pct, f.big_freq_pct,
 		f.rt_ratio, f.gpu_busy, f.gpu_mhz, f.psi_cpu, f.psi_mem,
-		f.psi_io, f.temp_soc_mc, f.temp_bat_mc, f.temp_slope_d10,
-		f.touch_rate, f.screen_on ? 1 : 0);
+		f.psi_io, f.temp_soc_mc, f.temp_cpu_mc, f.temp_gpu_mc,
+		f.temp_bat_mc, f.temp_slope_d10, f.touch_rate,
+		f.screen_on ? 1 : 0);
 }
 
 static ssize_t state_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
