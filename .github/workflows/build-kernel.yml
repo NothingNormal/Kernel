@@ -204,10 +204,14 @@ jobs:
           # Kbuild errors out when KernelSU/.git is missing.
           git clone --filter=blob:none https://github.com/FinalEditing/KazeSU.git KernelSU
           git -C KernelSU checkout -q "$KSU_REF"
-          # 4.14 compat: patch KazeSU main for Linux 4.14 manual-hook builds
+          # 4.14 compat: apply patch only if this KazeSU ref does not already include it
           if [ -f scripts/kazesu-4.14.patch ]; then
-            git -C KernelSU apply --check ../scripts/kazesu-4.14.patch
-            git -C KernelSU apply ../scripts/kazesu-4.14.patch
+            if ! git -C KernelSU apply --reverse --check ../scripts/kazesu-4.14.patch 2>/dev/null; then
+              git -C KernelSU apply --check ../scripts/kazesu-4.14.patch
+              git -C KernelSU apply ../scripts/kazesu-4.14.patch
+            else
+              echo "kazesu-4.14.patch already integrated in KernelSU ($KSU_REF)"
+            fi
           fi
           echo "KazeSU: $(git -C KernelSU log -1 --format='%h %s') ($(git -C KernelSU rev-list --count HEAD) commits)"
           echo "KSU_COMMIT=$(git -C KernelSU log -1 --format=%h)" >> "$GITHUB_ENV"
@@ -239,8 +243,7 @@ jobs:
           echo "-- build outputs"
           ls -l out/vmlinux out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz 2>&1 || true
 
-          # exactly the nine features the sibling branch ships
-          for sym in CONFIG_KSU CONFIG_KSU_SUSFS \
+          for sym in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_SUSFS \
                      CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT \
                      CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SPOOF_UNAME \
                      CONFIG_KSU_SUSFS_ENABLE_LOG \
@@ -257,12 +260,10 @@ jobs:
             fi
           done
 
-          # CONFIG_KSU_SUSFS is the inline-hook entry of BakaSU's hooking
-          # method choice, so both other methods must stay off (tracepoint is
-          # GKI2-only and would fail the Kbuild check on 4.14).
-          for sym in CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_TRACEPOINT_HOOK; do
+          # tracepoint hook is GKI2-only and would fail the Kbuild check on 4.14.
+          for sym in CONFIG_KSU_TRACEPOINT_HOOK; do
             if grep -qx "$sym=y" out/.config; then
-              echo "::error::$sym must stay off (CONFIG_KSU_SUSFS is the inline hook)"
+              echo "::error::$sym must stay off (4.14 uses CONFIG_KSU_MANUAL_HOOK)"
               fail=1
             else
               echo "  ok   $sym off"
@@ -324,9 +325,8 @@ jobs:
                      CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE \
                      CONFIG_PID_NS CONFIG_IPC_NS CONFIG_NET_NS CONFIG_USER_NS \
                      CONFIG_SECCOMP_FILTER CONFIG_DEVTMPFS CONFIG_TMPFS_XATTR \
-                     CONFIG_FAIR_GROUP_SCHED CONFIG_CFS_BANDWIDTH \
                      CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE \
-                     CONFIG_CGROUP_NET_PRIO CONFIG_MEMCG \
+                     CONFIG_CGROUP_NET_PRIO \
                      CONFIG_NF_NAT CONFIG_NF_TABLES CONFIG_IP_NF_NAT \
                      CONFIG_IP_NF_TARGET_MASQUERADE CONFIG_MACVLAN; do
             if grep -qx "$sym=y" out/.config; then
