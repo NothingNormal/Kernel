@@ -1,5 +1,5 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index e6905793..a6e88b5a 100644
+index e6905793..a19d202e 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
 @@ -90,6 +90,7 @@ kernelsu-objs += extension/cpu_spoof.o
@@ -66,6 +66,26 @@ index e6905793..a6e88b5a 100644
  KSU_VERSION_FULL := $(if $(call git_short_sha),v$(VERSION_TAG)-$(call git_short_sha)@$(call git_branch),v$(VERSION_TAG)-$(REPO_NAME)-unknown@unknown)
  $(info -- $(REPO_NAME) version: $(KSU_VERSION) [$(KSU_VERSION_FULL)])
  
+@@ -292,13 +312,12 @@ KSU_PACKAGE_NAME ?= com.kazesu.manager
+ else
+ KSU_PACKAGE_NAME ?= com.kazesu.manager.pr
+ endif
+-# KazeSU manager signing certificate. The manager APK is signed with the
+-# OriginSU keystore, so the kernel has to pin that certificate; with the old
+-# SukiSU hash the module loaded fine but is_manager_apk() always returned false
+-# and the manager reported "Not installed". Override either value to pin a
+-# different manager build.
+-KSU_EXPECTED_SIZE ?= 0x51c
+-KSU_EXPECTED_HASH ?= d91ed440459ff575f9bbdb0b294f8d679b1591a37538aafcf1d0073da5dbe968
++# Obsidian KazeSU manager signing certificate (`CN=Obsidian KazeSU Manager`).
++# Pin both size and SHA-256 here so direct kernel builds and build.sh stay in
++# lockstep with the rebuilt manager APK; override via make/env if signing with a
++# different key.
++KSU_EXPECTED_SIZE ?= 0x33f
++KSU_EXPECTED_HASH ?= 72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245
+ 
+ $(info -- KernelSU Manager package name: $(KSU_PACKAGE_NAME))
+ $(info -- KernelSU Manager signature size: $(KSU_EXPECTED_SIZE))
 diff --git a/kernel/Kconfig b/kernel/Kconfig
 index d18860f1..8ab1ba36 100644
 --- a/kernel/Kconfig
@@ -7781,53 +7801,3 @@ index 703e46c9..efbb72a5 100644
  }
  
  #ifdef CONFIG_KSU_TRACEPOINT_HOOK
-diff --git a/uapi/extension.h b/uapi/extension.h
-index afff2fc1..41347fa8 100644
---- a/uapi/extension.h
-+++ b/uapi/extension.h
-@@ -103,6 +103,7 @@ enum ksu_extension_id {
-     KSU_EXTENSION_DYNAMIC_MANAGER = 3,
-     KSU_EXTENSION_SUSFS = 4,
-     KSU_EXTENSION_VERSION_SPOOF = 5,
-+    KSU_EXTENSION_HIDEAPPS = 6,
- 
-     KSU_EXTENSION_MAX
- };
-@@ -254,6 +255,37 @@ struct ksu_version_spoof_cmd {
-     char default_full_version[255];
- };
- 
-+/* 6. HIDEAPPS SU */
-+#define KSU_HIDEAPPS_IO_OP_ADD       1u /* arg: NUL-terminated package name */
-+#define KSU_HIDEAPPS_IO_OP_DEL       2u /* arg: NUL-terminated package name */
-+#define KSU_HIDEAPPS_IO_OP_LIST      3u /* arg: user buf receiving "pkg\tuid\n..." */
-+#define KSU_HIDEAPPS_IO_OP_SET_ALL   4u /* arg: newline/comma-separated package list */
-+#define KSU_HIDEAPPS_IO_OP_GET_STATE 5u /* out: flags, uid=count, buf_size=enabled */
-+#define KSU_HIDEAPPS_IO_OP_SET_FLAGS 6u /* in: flags bitmask */
-+#define KSU_HIDEAPPS_IO_OP_CHECK_UID 7u /* in: uid, out: flags (0/1) */
-+
-+#define KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT (1u << 0)
-+#define KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE      (1u << 1)
-+#define KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE   (1u << 2)
-+#define KSU_HIDEAPP_FLAG_SELINUX_MASK       (1u << 3)
-+#define KSU_HIDEAPP_FLAG_PROC_UID_HIDE      (1u << 4)
-+#define KSU_HIDEAPP_FLAG_CMDLINE_SANITIZE   (1u << 5)
-+#define KSU_HIDEAPP_FLAG_COVER_ISOLATED     (1u << 6)
-+#define KSU_HIDEAPP_FLAGS_ALL \
-+    (KSU_HIDEAPP_FLAG_SUPERCALL_BLACKOUT | KSU_HIDEAPP_FLAG_VFS_AUTO_HIDE | \
-+     KSU_HIDEAPP_FLAG_MOUNT_FORCE_HIDE   | KSU_HIDEAPP_FLAG_SELINUX_MASK  | \
-+     KSU_HIDEAPP_FLAG_PROC_UID_HIDE      | KSU_HIDEAPP_FLAG_CMDLINE_SANITIZE | \
-+     KSU_HIDEAPP_FLAG_COVER_ISOLATED)
-+#define KSU_HIDEAPP_FLAGS_DEFAULT KSU_HIDEAPP_FLAGS_ALL
-+
-+struct ksu_extension_hideapps_cmd {
-+    __u32 op;
-+    __u32 flags;
-+    __u32 uid;
-+    __u32 buf_size;
-+    __aligned_u64 arg;
-+};
-+
- /* IOCTL command: one ioctl, extension handlers are enumerated above. */
- static const __u32 KSU_IOCTL_EXTENSION =
-     _IOC(_IOC_READ | _IOC_WRITE, 'K', 300, sizeof(struct ksu_extension_cmd));

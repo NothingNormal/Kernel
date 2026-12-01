@@ -47,7 +47,7 @@ permissions:
 
 env:
   NEUTRON_TAG: ${{ github.event.inputs.neutron_tag || '06092026' }}
-  KSU_REF: 72fe2308bc20fbb1d3a73c80873f35b604d57e32
+  KSU_REF: da0960ae091388cffe25222398e690542c0d2284
   NEUTRON_DIR: /home/runner/neutron-clang
   CCACHE_MAXSIZE: 4G
   CCACHE_COMPRESSLEVEL: 1
@@ -202,7 +202,7 @@ jobs:
           # source is not vendored. Full history (blobless) is required:
           # OriginSU computes KSU_VERSION as 30000 + commit count + 700 and its
           # Kbuild errors out when KernelSU/.git is missing.
-          git clone --filter=blob:none https://github.com/KazeSU/KazeSU KernelSU
+          git clone --filter=blob:none https://github.com/FinalEditing/KazeSU.git KernelSU
           git -C KernelSU checkout -q "$KSU_REF"
           # 4.14 compat: patch KazeSU main for Linux 4.14 manual-hook builds
           if [ -f scripts/kazesu-4.14.patch ]; then
