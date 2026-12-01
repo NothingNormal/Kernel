@@ -1,13 +1,13 @@
-# Sixfaced Kernel CI — miatoll (SM6250), arm64, 4.14
+# Obsidian Kernel CI — miatoll (SM6250), arm64, 4.14
 #
 # Adapted for this fork:
 #   * OriginSU + SUSFS v2.3.0 + NoMount v2.2.0 are built in -> artifact, job and zip names say
-#     OriginSU, matching build.sh (Sixfaced-V5-OriginSU-*.zip)
+#     OriginSU, matching build.sh (Obsidian-V5-OriginSU-*.zip)
 #     OriginSU is NOT vendored: drivers/kernelsu is a symlink to
 #     ../KernelSU/kernel, and the driver is cloned here from KazeSU/KazeSU.
 #
 # bakasu branch only: builds on this branch additionally publish
-# Sixfaced-miatoll-BakaSU.zip as a NEW asset on the "latest" release.
+# Obsidian-miatoll-BakaSU.zip as a NEW asset on the "latest" release.
 # The KSU and KSUN publishing path is untouched; BakaSU is only uploaded
 # when both of those assets are already present, and the upload can never
 # clobber them because its file name is distinct.
@@ -18,7 +18,7 @@
 #     iterations still make progress
 #   * artifact upload fails loudly if the zip is missing instead of
 #     silently "warning"
-name: Sixfaced Kernel CI
+name: Obsidian Kernel CI
 
 on:
   # manual runs, with the toolchain tag overridable for testing a bump
@@ -56,7 +56,7 @@ env:
 
 jobs:
   build:
-    name: Build Sixfaced (miatoll, arm64, OriginSU)
+    name: Build Obsidian (miatoll, arm64, OriginSU)
     runs-on: ubuntu-24.04
     # LTO + Polly on a 4 vCPU runner is slow; 6h is the GitHub maximum
     timeout-minutes: 360
@@ -71,7 +71,7 @@ jobs:
       - name: Show build inputs
         run: |
           {
-            echo "## Sixfaced build inputs"
+            echo "## Obsidian build inputs"
             echo
             echo "| item | value |"
             echo "|---|---|"
@@ -412,10 +412,10 @@ jobs:
         if: success()
         run: |
           set -euo pipefail
-          ZIP=$(ls -1 AnyKernel/Sixfaced-*.zip | head -1)
+          ZIP=$(ls -1 AnyKernel/Obsidian-*.zip | head -1)
           ls -lh "$ZIP"
           {
-            echo "## Sixfaced build artifact"
+            echo "## Obsidian build artifact"
             echo
             echo "| item | value |"
             echo "|---|---|"
@@ -431,8 +431,8 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Sixfaced-OriginSU-miatoll
-          path: AnyKernel/Sixfaced-*.zip
+          name: Obsidian-OriginSU-miatoll
+          path: AnyKernel/Obsidian-*.zip
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
@@ -443,7 +443,7 @@ jobs:
           LOG="$RUNNER_TEMP/build.log"
           [ -f "$LOG" ] || : > "$LOG"
           {
-            echo "# Sixfaced CI - FAILED run #${{ github.run_number }}"
+            echo "# Obsidian CI - FAILED run #${{ github.run_number }}"
             echo
             echo "- run URL : ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo "- ref     : ${{ github.ref }}"
@@ -480,7 +480,7 @@ jobs:
           RUNDIR="runs/$(date -u +%Y%m%d-%H%M%S)-run${{ github.run_number }}"
           WORK=/tmp/logpush
           rm -rf "$WORK"; git init -q "$WORK"; cd "$WORK"
-          git config user.name  "sixfaced-ci[bot]"
+          git config user.name  "obsidian-ci[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch -q --depth=1 origin build-logs || true
@@ -525,8 +525,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          SRC=$(ls -1 AnyKernel/Sixfaced-*.zip | head -1)
-          OUT="$RUNNER_TEMP/Sixfaced-miatoll-KSUN.zip"
+          SRC=$(ls -1 AnyKernel/Obsidian-*.zip | head -1)
+          OUT="$RUNNER_TEMP/Obsidian-miatoll-KSUN.zip"
           cp "$SRC" "$OUT"
           ls -lh "$SRC" "$OUT"
           # the release must already exist - do NOT create or edit it here
@@ -548,7 +548,7 @@ jobs:
           mapfile -t ASSETS < <(gh release view latest --json assets -q '.assets[].name')
           printf 'existing assets:\n'
           printf '  %s\n' "${ASSETS[@]}"
-          for want in Sixfaced-miatoll-KSU.zip Sixfaced-miatoll-KSUN.zip; do
+          for want in Obsidian-miatoll-KSU.zip Obsidian-miatoll-KSUN.zip; do
             if printf '%s\n' "${ASSETS[@]}" | grep -qx "$want"; then
               echo "  ok   $want is present"
             else
@@ -556,8 +556,8 @@ jobs:
               exit 1
             fi
           done
-          SRC=$(ls -1 AnyKernel/Sixfaced-*.zip | head -1)
-          OUT="$RUNNER_TEMP/Sixfaced-miatoll-BakaSU.zip"
+          SRC=$(ls -1 AnyKernel/Obsidian-*.zip | head -1)
+          OUT="$RUNNER_TEMP/Obsidian-miatoll-BakaSU.zip"
           cp "$SRC" "$OUT"
           ls -lh "$SRC" "$OUT"
           gh release upload latest "$OUT" --clobber
@@ -565,8 +565,8 @@ jobs:
             -q '.assets[] | .name + "  " + (.size|tostring) + " bytes"'
 
       # OriginSU branch only. Adds a separate asset to the latest release
-      # named Sixfaced-miatoll-OriginSU.zip without replacing the other three assets
-      # (Sixfaced-miatoll-KSU.zip, Sixfaced-miatoll-KSUN.zip, Sixfaced-miatoll-BakaSU.zip).
+      # named Obsidian-miatoll-OriginSU.zip without replacing the other three assets
+      # (Obsidian-miatoll-KSU.zip, Obsidian-miatoll-KSUN.zip, Obsidian-miatoll-BakaSU.zip).
       - name: Publish OriginSU zip to the 'latest' release
         if: success() && github.ref == 'refs/heads/OriginSU'
         env:
@@ -576,30 +576,30 @@ jobs:
           mapfile -t ASSETS < <(gh release view latest --json assets -q '.assets[].name')
           printf 'existing assets:\n'
           printf '  %s\n' "${ASSETS[@]}"
-          for want in Sixfaced-miatoll-KSU.zip Sixfaced-miatoll-KSUN.zip Sixfaced-miatoll-BakaSU.zip; do
+          for want in Obsidian-miatoll-KSU.zip Obsidian-miatoll-KSUN.zip Obsidian-miatoll-BakaSU.zip; do
             if printf '%s\n' "${ASSETS[@]}" | grep -qx "$want"; then
               echo "  ok   $want is present"
             else
               echo "::warning::$want is not present on latest release"
             fi
           done
-          SRC=$(ls -1 AnyKernel/Sixfaced-*.zip | head -1)
-          OUT="$RUNNER_TEMP/Sixfaced-miatoll-OriginSU.zip"
+          SRC=$(ls -1 AnyKernel/Obsidian-*.zip | head -1)
+          OUT="$RUNNER_TEMP/Obsidian-miatoll-OriginSU.zip"
           cp "$SRC" "$OUT"
           ls -lh "$SRC" "$OUT"
           gh release upload latest "$OUT" --clobber
           gh release view latest --json assets \
             -q '.assets[] | .name + "  " + (.size|tostring) + " bytes"'
 
-      # kazesu branch only. Publishes Sixfaced-miatoll-KazeSU.zip onto 'latest'.
+      # kazesu branch only. Publishes Obsidian-miatoll-KazeSU.zip onto 'latest'.
       - name: Publish KazeSU zip to the 'latest' release
         if: success() && github.ref == 'refs/heads/kazesu'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          SRC=$(ls -1 AnyKernel/Sixfaced-*.zip | head -1)
-          OUT="$RUNNER_TEMP/Sixfaced-miatoll-KazeSU.zip"
+          SRC=$(ls -1 AnyKernel/Obsidian-*.zip | head -1)
+          OUT="$RUNNER_TEMP/Obsidian-miatoll-KazeSU.zip"
           cp "$SRC" "$OUT"
           ls -lh "$SRC" "$OUT"
           gh release view latest --json tagName -q '.tagName'

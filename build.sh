@@ -9,8 +9,8 @@ cd "$(dirname "$(readlink -f "$0")")" || exit 1
 export LC_ALL=C
 TANGGAL=$(date +"%Y%m%d-%H")
 export ARCH=arm64
-export KBUILD_BUILD_HOST=android-build
-export KBUILD_BUILD_USER="unknown"
+export KBUILD_BUILD_HOST=Obsidian
+export KBUILD_BUILD_USER="AbdoElbanaa"
 
 # ---------------------------------------------------------------------------
 # Host prerequisites. Check them here, before anything is downloaded, so a
@@ -237,7 +237,7 @@ cp out/arch/arm64/boot/Image.gz AnyKernel
 [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel
 [ -f out/arch/arm64/boot/dtb.img ] && cp out/arch/arm64/boot/dtb.img AnyKernel/dtb
 cd AnyKernel
-zip -r9 Sixfaced-V5-KazeSU-miatoll-${TANGGAL}.zip *
+zip -r9 Obsidian-KazeSU-miatoll-${TANGGAL}.zip *
 cd ../
 fi
 }

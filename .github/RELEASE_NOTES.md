@@ -1,4 +1,4 @@
-## Sixfaced KSUN — miatoll (4.14)
+## Obsidian Kernel (KazeSU) — miatoll (4.14)
 
 Kernel image for the Xiaomi **miatoll** family — Redmi Note 9S, Redmi Note 9 Pro,
 Redmi Note 9 Pro Max, POCO M2 Pro.
