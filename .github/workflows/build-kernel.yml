@@ -321,7 +321,7 @@ jobs:
           # task_profiles, and the Droidspaces option set for containers.
           for sym in CONFIG_UCLAMP_TASK CONFIG_UCLAMP_TASK_GROUP \
                      CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
-                     CONFIG_SCHED_TUNE CONFIG_SCHED_CASS \
+                     CONFIG_SCHED_TUNE CONFIG_DEFAULT_USE_ENERGY_AWARE \
                      CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE \
                      CONFIG_PID_NS CONFIG_IPC_NS CONFIG_NET_NS CONFIG_USER_NS \
                      CONFIG_SECCOMP_FILTER CONFIG_DEVTMPFS CONFIG_TMPFS_XATTR \
