@@ -103,6 +103,7 @@ struct oai_state {
 	struct thermal_zone_device *tz_bat;
 	int prev_soc_mc;
 	u64 prev_temp_ns;
+	u64 last_thermal_ns;
 
 	/* Current features & inference output */
 	struct oai_features feat;
@@ -264,32 +265,40 @@ static void oai_sample_features(struct oai_state *ai, u64 now_ns)
 	f->psi_io = 0;
 #endif
 
-	oai_probe_thermal_zones(ai);
-	if (ai->tz_soc && thermal_zone_get_temp(ai->tz_soc, &temp_mc) == 0) {
-		if (ai->prev_temp_ns && now_ns > ai->prev_temp_ns) {
-			u64 dt_temp_ms = (now_ns - ai->prev_temp_ns) / 1000000ULL;
+	/*
+	 * Chassis/battery thermal mass changes over seconds, not sub-second ticks.
+	 * Throttle the 4 thermal-zone reads (SPMI ADC5 + QG + TSENS) to >= 3s so
+	 * continuous screen-on classification doesn't wake PMIC/SPMI twice a second.
+	 */
+	if (!ai->last_thermal_ns || now_ns - ai->last_thermal_ns >= 3000000000ULL) {
+		oai_probe_thermal_zones(ai);
+		if (ai->tz_soc && thermal_zone_get_temp(ai->tz_soc, &temp_mc) == 0) {
+			if (ai->prev_temp_ns && now_ns > ai->prev_temp_ns) {
+				u64 dt_temp_ms = (now_ns - ai->prev_temp_ns) / 1000000ULL;
 
-			if (dt_temp_ms >= 2000ULL) {
-				s64 dmc = (s64)temp_mc - (s64)ai->prev_soc_mc;
-				/* dmc (mC) over dt_temp_ms -> tenths of C per min */
-				s64 slope = div64_s64(dmc * 600LL, (s64)dt_temp_ms);
+				if (dt_temp_ms >= 2000ULL) {
+					s64 dmc = (s64)temp_mc - (s64)ai->prev_soc_mc;
+					/* dmc (mC) over dt_temp_ms -> tenths of C per min */
+					s64 slope = div64_s64(dmc * 600LL, (s64)dt_temp_ms);
 
-				f->temp_slope_d10 = clamp_t(int, (int)slope, -200, 200);
+					f->temp_slope_d10 = clamp_t(int, (int)slope, -200, 200);
+					ai->prev_soc_mc = temp_mc;
+					ai->prev_temp_ns = now_ns;
+				}
+			} else {
 				ai->prev_soc_mc = temp_mc;
 				ai->prev_temp_ns = now_ns;
 			}
-		} else {
-			ai->prev_soc_mc = temp_mc;
-			ai->prev_temp_ns = now_ns;
+			f->temp_soc_mc = temp_mc;
 		}
-		f->temp_soc_mc = temp_mc;
+		if (ai->tz_bat && thermal_zone_get_temp(ai->tz_bat, &temp_mc) == 0)
+			f->temp_bat_mc = temp_mc;
+		if (ai->tz_cpu && thermal_zone_get_temp(ai->tz_cpu, &temp_mc) == 0)
+			f->temp_cpu_mc = temp_mc;
+		if (ai->tz_gpu && thermal_zone_get_temp(ai->tz_gpu, &temp_mc) == 0)
+			f->temp_gpu_mc = temp_mc;
+		ai->last_thermal_ns = now_ns;
 	}
-	if (ai->tz_bat && thermal_zone_get_temp(ai->tz_bat, &temp_mc) == 0)
-		f->temp_bat_mc = temp_mc;
-	if (ai->tz_cpu && thermal_zone_get_temp(ai->tz_cpu, &temp_mc) == 0)
-		f->temp_cpu_mc = temp_mc;
-	if (ai->tz_gpu && thermal_zone_get_temp(ai->tz_gpu, &temp_mc) == 0)
-		f->temp_gpu_mc = temp_mc;
 
 	dt_ms = ai->last_sample_ns ? ((now_ns - ai->last_sample_ns) / 1000000ULL) :
 				     ai->sample_interval_ms;
@@ -441,7 +450,7 @@ static void oai_work_fn(struct work_struct *work)
 	unsigned int next_ms = 500;
 
 	mutex_lock(&ai->lock);
-	if (ai->enabled && atomic_read(&ai->screen_on)) {
+	if (ai->enabled && ai->mode != 0 && atomic_read(&ai->screen_on)) {
 		if (ai->last_sample_ns && now_ns > ai->last_sample_ns) {
 			u64 dt_ms = min_t(u64, (now_ns - ai->last_sample_ns) / 1000000ULL, 10000ULL);
 			ai->class_time_ms[ai->active_class] += dt_ms;
@@ -473,7 +482,7 @@ static int oai_drm_notifier_cb(struct notifier_block *nb,
 		cancel_delayed_work(&ai->work);
 	} else if (blank == MSM_DRM_BLANK_UNBLANK) {
 		atomic_set(&ai->screen_on, 1);
-		if (READ_ONCE(ai->enabled)) {
+		if (READ_ONCE(ai->enabled) && READ_ONCE(ai->mode) != 0) {
 			queue_delayed_work(system_power_efficient_wq, &ai->work,
 					   msecs_to_jiffies(250));
 		}
@@ -556,7 +565,7 @@ static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	mutex_lock(&g_oai->lock);
 	g_oai->enabled = !!val;
-	if (g_oai->enabled && atomic_read(&g_oai->screen_on)) {
+	if (g_oai->enabled && g_oai->mode != 0 && atomic_read(&g_oai->screen_on)) {
 		g_oai->last_sample_ns = ktime_get_ns();
 		queue_delayed_work(system_power_efficient_wq, &g_oai->work,
 				   msecs_to_jiffies(200));
@@ -582,6 +591,13 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	mutex_lock(&g_oai->lock);
 	g_oai->mode = val;
+	if (g_oai->enabled && g_oai->mode != 0 && atomic_read(&g_oai->screen_on)) {
+		g_oai->last_sample_ns = ktime_get_ns();
+		queue_delayed_work(system_power_efficient_wq, &g_oai->work,
+				   msecs_to_jiffies(200));
+	} else {
+		cancel_delayed_work(&g_oai->work);
+	}
 	mutex_unlock(&g_oai->lock);
 	return count;
 }
@@ -779,7 +795,7 @@ static int __init obsidian_ai_init(void)
 
 	ai->enabled = true;
 	ai->mode = 3; /* Smart Hybrid default */
-	ai->sample_interval_ms = 500;
+	ai->sample_interval_ms = 1000;
 	ai->hysteresis_ms = 2500;
 	ai->override_class = -1;
 	ai->active_class = OAI_DAILY_SMOOTH;
