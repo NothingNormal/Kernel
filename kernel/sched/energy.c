@@ -107,13 +107,6 @@ void init_sched_energy_costs(void)
 				      GFP_NOWAIT);
 
 			nstates = (prop->length / sizeof(u32)) / 2;
-			if (!freq_energy_model && nstates > 0 &&
-			    be32_to_cpup((const __be32 *)prop->value +
-					 (nstates - 1) * 2) >
-			    SCHED_CAPACITY_SCALE) {
-				freq_energy_model = true;
-				pr_info("Auto-detected frequency-based sched-energy-costs table\n");
-			}
 			cap_states = kcalloc(nstates,
 					     sizeof(struct capacity_state),
 					     GFP_NOWAIT);
@@ -214,7 +207,6 @@ static int sched_energy_probe(struct platform_device *pdev)
 				ret = PTR_ERR(opp);
 			goto exit;
 		}
-		dev_pm_opp_put(opp);
 
 		/* Convert HZ to KHZ */
 		max_frequencies[cpu] /= 1000;
