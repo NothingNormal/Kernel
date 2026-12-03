@@ -62,6 +62,72 @@ static int drv2624_stop(struct drv2624_data *pDRV2624);
 static int drv2624_recover(struct drv2624_data *pDRV2624);
 static unsigned char *rtp_data;
 static void drv2624_set_mode_reg(struct drv2624_data *pDRV2624, char WorkMode);
+static void haptics_set_gain_work_routine(struct work_struct *work);
+
+static u8 drv2624_calc_constant_rtp(struct drv2624_data *pDRV2624)
+{
+	u32 ulevel = clamp_t(int, READ_ONCE(pDRV2624->ulevel), 0, DRV2624_ULEVEL_MAX);
+	u32 gain = clamp_t(unsigned int, READ_ONCE(pDRV2624->gain), 0, 255);
+	u32 ff_gain = min_t(u16, READ_ONCE(pDRV2624->ff_gain), STRONG_MAGNITUDE);
+	u32 scaled;
+
+	if (!ulevel || !gain || !ff_gain)
+		return 0;
+
+	scaled = DIV_ROUND_CLOSEST(DRV2624_CONSTANT_GAIN * gain, DRV2624_GAIN_FULL);
+	scaled = DIV_ROUND_CLOSEST(scaled * ulevel, DRV2624_ULEVEL_MAX);
+	scaled = DIV_ROUND_CLOSEST(scaled * ff_gain, STRONG_MAGNITUDE);
+	return (u8)clamp_t(u32, scaled, 1, 0x7f);
+}
+
+static u8 drv2624_scale_signed_rtp(struct drv2624_data *pDRV2624, int raw_data)
+{
+	u32 ulevel = clamp_t(int, READ_ONCE(pDRV2624->ulevel), 0, DRV2624_ULEVEL_MAX);
+	u32 ff_gain = min_t(u16, READ_ONCE(pDRV2624->ff_gain), STRONG_MAGNITUDE);
+	s8 sample = (s8)(raw_data & 0xff);
+	int mag = abs((int)sample);
+	int scaled;
+
+	if (!sample || !ulevel || !ff_gain)
+		return 0;
+
+	scaled = DIV_ROUND_CLOSEST(mag * ulevel, DRV2624_ULEVEL_MAX);
+	scaled = DIV_ROUND_CLOSEST(scaled * ff_gain, STRONG_MAGNITUDE);
+	scaled = clamp(scaled, 1, 127);
+	return (u8)(sample < 0 ? -scaled : scaled);
+}
+
+static int drv2624_apply_ram_scale(struct drv2624_data *pDRV2624, int magnitude)
+{
+	u32 ulevel = clamp_t(int, READ_ONCE(pDRV2624->ulevel), 0, DRV2624_ULEVEL_MAX);
+	u32 mag = clamp(magnitude, 0, STRONG_MAGNITUDE);
+	u32 scale;
+	u8 rated;
+	u8 odclamp;
+	int ret;
+
+	if (!mag)
+		mag = STRONG_MAGNITUDE;
+	if (!ulevel)
+		return 0;
+
+	scale = DIV_ROUND_CLOSEST(mag * ulevel, STRONG_MAGNITUDE);
+	rated = (u8)clamp_t(u32,
+			    DIV_ROUND_CLOSEST(DRV2624_RATED_VOLTAGE_NORMAL * scale,
+					      DRV2624_ULEVEL_MAX),
+			    1, DRV2624_RATED_VOLTAGE_NORMAL);
+	odclamp = (u8)clamp_t(u32,
+			      DIV_ROUND_CLOSEST(DRV2624_ODCLAMP_NORMAL * scale,
+						DRV2624_ULEVEL_MAX),
+			      1, DRV2624_ODCLAMP_NORMAL);
+	ret = drv2624_reg_write(pDRV2624, DRV2624_REG_RATED_VOLTAGE, rated);
+	if (ret < 0)
+		return ret;
+	ret = drv2624_reg_write(pDRV2624, DRV2624_REG_OVERDRIVE_CLAMP, odclamp);
+	if (ret < 0)
+		return ret;
+	return 1;
+}
 
 static void get_command_str(struct drv2624_data *pDRV2624, unsigned int generation)
 {
@@ -81,7 +147,7 @@ static void get_command_str(struct drv2624_data *pDRV2624, unsigned int generati
 		if (command == 'w') {
 			nResult =
 			    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
-					      data);
+					      drv2624_scale_signed_rtp(pDRV2624, data));
 			if (nResult < 0) {
 				dev_err(pDRV2624->dev,
 					"%s write rtp_input_value failed %d\n",
@@ -995,17 +1061,89 @@ cali_save_show(struct device *dev, struct device_attribute *attr,
 	return nResult;
 }
 
+static ssize_t drv2624_ulevel_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	int ulevel = READ_ONCE(pDRV2624->ulevel);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%02x\n", ulevel);
+}
+
+static ssize_t drv2624_ulevel_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t size)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	unsigned int val = 0;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &val);
+	if (rc < 0)
+		return rc;
+	if (val > DRV2624_ULEVEL_MAX)
+		return -ERANGE;
+
+	mutex_lock(&pDRV2624->lock);
+	WRITE_ONCE(pDRV2624->ulevel, (int)val);
+	if (pDRV2624->mnVibratorPlaying == YES &&
+	    pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
+				  drv2624_calc_constant_rtp(pDRV2624));
+	}
+	mutex_unlock(&pDRV2624->lock);
+	return size;
+}
+
+static ssize_t drv2624_gain_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	unsigned int gain = READ_ONCE(pDRV2624->gain);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%02x\n", gain);
+}
+
+static ssize_t drv2624_gain_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t size)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	unsigned int val = 0;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &val);
+	if (rc < 0)
+		return rc;
+	if (val > 255)
+		return -ERANGE;
+
+	mutex_lock(&pDRV2624->lock);
+	WRITE_ONCE(pDRV2624->gain, val);
+	if (pDRV2624->mnVibratorPlaying == YES &&
+	    pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
+				  drv2624_calc_constant_rtp(pDRV2624));
+	}
+	mutex_unlock(&pDRV2624->lock);
+	return size;
+}
+
 static DEVICE_ATTR(enable, 0664, drv2624_vibrator_show, drv2624_vibrator_store);
 static DEVICE_ATTR(cali, 0664, drv2624_show, drv2624_store);
 static DEVICE_ATTR(NAME, 0664, NAME_show, NAME_store);
 static DEVICE_ATTR(Reg_wr, 0664, reg_val_show, reg_val_store);
 static DEVICE_ATTR(cali_save, 0664, cali_save_show, cali_save_store);
+static DEVICE_ATTR(ulevel, 0644, drv2624_ulevel_show, drv2624_ulevel_store);
+static DEVICE_ATTR(gain, 0644, drv2624_gain_show, drv2624_gain_store);
 static struct attribute *drv2624_vibrator_attributes[] = {
 	&dev_attr_cali.attr,
 	&dev_attr_NAME.attr,
 	&dev_attr_Reg_wr.attr,
 	&dev_attr_enable.attr,
 	&dev_attr_cali_save.attr,
+	&dev_attr_ulevel.attr,
+	&dev_attr_gain.attr,
 	NULL
 };
 
@@ -1044,6 +1182,9 @@ static int drv2624_playEffect(struct drv2624_data *pDRV2624)
 	dev_dbg(pDRV2624->dev, "%s;enter\n", __func__);
 	nResult = drv2624_change_mode(pDRV2624, DRV2624_WAVE_SEQ_MODE);
 	if (nResult < 0)
+		goto end;
+	nResult = drv2624_apply_ram_scale(pDRV2624, pDRV2624->play.magnitude);
+	if (nResult <= 0)
 		goto end;
 	nResult = drv2624_set_go_bit(pDRV2624, GO);
 	if (nResult < 0) {
@@ -1654,8 +1795,14 @@ static void haptics_playback_work_routine(struct work_struct *work)
 				nResult);
 			break;
 		}
-		nResult =
-		    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, DRV2624_CONSTANT_GAIN);
+		{
+			u8 rtp_val = drv2624_calc_constant_rtp(pDRV2624);
+
+			if (!rtp_val)
+				goto end;
+			nResult =
+			    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, rtp_val);
+		}
 		if (nResult < 0)
 			break;
 		nResult = drv2624_set_go_bit(pDRV2624, GO);
@@ -1720,30 +1867,27 @@ static int drv2624_haptics_erase(struct input_dev *dev, int effect_id)
 	return 0;
 }
 
-/* NOTE: gain range: 0 ~ 0x7f*/
+static void haptics_set_gain_work_routine(struct work_struct *work)
+{
+	struct drv2624_data *pDRV2624 =
+	    container_of(work, struct drv2624_data, haptics_set_gain_work);
+
+	mutex_lock(&pDRV2624->lock);
+	if (pDRV2624->mnVibratorPlaying == YES &&
+	    pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
+				  drv2624_calc_constant_rtp(pDRV2624));
+	}
+	mutex_unlock(&pDRV2624->lock);
+}
+
+/* NOTE: FF_GAIN from VibratorOL ranges 0 ~ STRONG_MAGNITUDE (0x7fff). */
 static void drv2624_haptics_set_gain(struct input_dev *dev, u16 gain)
 {
 	struct drv2624_data *pDRV2624 = input_get_drvdata(dev);
-#if 0
-	struct drv2624_constant_playinfo *play = &pDRV2624->play;
-	if (gain == 0)
-		return;
 
-	else if (gain > 0x7f)
-		gain = 0x7f;
-	/*
-	   play->rtp_input =
-	   (gain - LIGHT_MAGNITUDE) * 255 / (STRONG_MAGNITUDE -
-	   LIGHT_MAGNITUDE);
-	 */
-	play->rtp_input = gain;
-	dev_dbg(pDRV2624->dev, "upload constant effect, rtp_input=%d\n",
-		play->rtp_input);
-	dev_dbg(pDRV2624->dev, "enter drv264_reg_write rtp_input\n");
-	//schedule_work(&pDRV2624->haptics_set_gain_work);
-#endif
-	dev_dbg(pDRV2624->dev, "%s: enter\n", __func__);
-
+	WRITE_ONCE(pDRV2624->ff_gain, min_t(u16, gain, STRONG_MAGNITUDE));
+	schedule_work(&pDRV2624->haptics_set_gain_work);
 }
 
 static struct file_operations fops = {
@@ -1804,7 +1948,6 @@ static int Haptics_init(struct drv2624_data *pDRV2624)
 #endif
 	//INIT_WORK(&pDRV2624->haptics_set_gain_work,
 	//         haptics_set_gain_work_routine);
-	mutex_init(&pDRV2624->lock);
 	return 0;
 }
 
@@ -2116,6 +2259,12 @@ static int drv2624_i2c_probe(struct i2c_client *client,
 		drv2624_hw_reset(pDRV2624);
 	}
 	mutex_init(&pDRV2624->dev_lock);
+	mutex_init(&pDRV2624->lock);
+	pDRV2624->ulevel = DRV2624_ULEVEL_MAX;
+	pDRV2624->gain = DRV2624_GAIN_FULL;
+	pDRV2624->ff_gain = STRONG_MAGNITUDE;
+	INIT_WORK(&pDRV2624->haptics_set_gain_work,
+		  haptics_set_gain_work_routine);
 	nResult = drv2624_reg_read(pDRV2624, DRV2624_REG_ID);
 	if (nResult != 0x3)
 		goto exit_gpio_request_failed1;
@@ -2263,6 +2412,7 @@ static int drv2624_i2c_remove(struct i2c_client *client)
 		gpio_free(pDRV2624->msPlatData.mnGpioNRST);
 	if (pDRV2624->msPlatData.mnGpioINT)
 		gpio_free(pDRV2624->msPlatData.mnGpioINT);
+	cancel_work_sync(&pDRV2624->haptics_set_gain_work);
 	misc_deregister(&drv2624_misc);
 	input_ff_destroy(pDRV2624->input_dev);
 	mutex_destroy(&pDRV2624->lock);
@@ -2281,6 +2431,7 @@ static int __maybe_unused drv2624_suspend(struct device *dev)
 {
 	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
 	dev_dbg(pDRV2624->dev, "%s enter!\n", __func__);
+	cancel_work_sync(&pDRV2624->haptics_set_gain_work);
 	mutex_lock(&pDRV2624->lock);
 	if (hrtimer_active(&pDRV2624->haptics_timer)
 	    || pDRV2624->mnVibratorPlaying) {

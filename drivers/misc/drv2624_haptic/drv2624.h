@@ -118,6 +118,10 @@
 #define	DRV2624_REG_LOOP_CONTROL	0x23
 #define	BEMFGAIN_MASK			0x03
 #define DRV2624_CONSTANT_GAIN 		0x44
+#define DRV2624_GAIN_FULL		0x80
+#define DRV2624_ULEVEL_MAX		128
+#define DRV2624_RATED_VOLTAGE_NORMAL	0x71
+#define DRV2624_ODCLAMP_NORMAL		0xb6
 
 #define	DRV2624_REG_DRIVE_TIME		0x27
 #define	DRIVE_TIME_MASK				0x1f
@@ -331,9 +335,10 @@ struct drv2624_data {
 
 #endif				/*  */
 	struct work_struct haptics_playback_work;
-	//struct workqueue_struct *cali_write_workqueue;
-	//struct delayed_work cali_write_work;
-	//struct work_struct haptics_set_gain_work;
+	struct work_struct haptics_set_gain_work;
+	int ulevel;
+	unsigned int gain;
+	u16 ff_gain;
 #ifdef DRV_BOOT_CALIB
 #define DELAY_BOOT_CALIB
 #ifdef DELAY_BOOT_CALIB
