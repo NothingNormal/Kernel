@@ -75,6 +75,9 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 static bool print_parsed_dt;
 module_param_named(print_parsed_dt, print_parsed_dt, bool, 0664);
 
+static bool sleep_disabled;
+module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
+
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
  *
@@ -485,23 +488,84 @@ static bool psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 		struct cpuidle_device *dev, bool *stop_tick)
 {
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	uint32_t latency_us = cpuidle_governor_latency_req(dev->cpu);
+	uint32_t sleep_us = UINT_MAX;
+	int i, best = 0;
+
 #ifdef CONFIG_NO_HZ_COMMON
 	ktime_t delta_next;
 	s64 duration_ns = tick_nohz_get_sleep_length(&delta_next);
 
 	if (duration_ns <= TICK_NSEC)
 		*stop_tick = false;
+	if (duration_ns > 0)
+		sleep_us = (uint32_t)min_t(s64, duration_ns / NSEC_PER_USEC,
+					   (s64)UINT_MAX);
+	else
+		sleep_us = 0;
 #endif
 
-	return 0;
+	if (unlikely(!cpu) || sleep_disabled)
+		return 0;
+
+	for (i = 1; i < cpu->nlevels && i < drv->state_count; i++) {
+		struct power_params *pwr = &cpu->levels[i].pwr;
+
+		if (drv->states[i].disabled || dev->states_usage[i].disable)
+			continue;
+		if (!lpm_cpu_mode_allow(dev->cpu, i, true))
+			continue;
+		if (latency_us < pwr->exit_latency)
+			break;
+		if (sleep_us < pwr->min_residency)
+			break;
+		best = i;
+	}
+
+	return best;
 }
 
 static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 		struct cpuidle_driver *drv, int idx)
 {
-	wfi();
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	const struct cpumask *cpumask = get_cpu_mask(dev->cpu);
+	bool success = false;
+	int64_t start_time, end_time;
 
-	return idx;
+	if (unlikely(!cpu || idx < 0))
+		return -EINVAL;
+
+	if (sleep_disabled)
+		idx = 0;
+
+	while (idx > 0 && !lpm_cpu_mode_allow(dev->cpu, idx, true))
+		idx--;
+
+	if (!idx) {
+		cpu_do_idle();
+		return 0;
+	}
+
+	start_time = ktime_to_ns(ktime_get());
+	cpu_prepare(cpu, idx, true);
+	cluster_prepare(cpu->parent, cpumask, idx, true, start_time);
+
+	trace_cpu_idle_enter_rcuidle(idx);
+	lpm_stats_cpu_enter(idx, start_time);
+
+	if (!need_resched())
+		success = psci_enter_sleep(cpu, idx, true);
+
+	end_time = ktime_to_ns(ktime_get());
+	lpm_stats_cpu_exit(idx, end_time, success);
+	trace_cpu_idle_exit_rcuidle(idx, success);
+
+	cluster_unprepare(cpu->parent, cpumask, idx, true, end_time, success);
+	cpu_unprepare(cpu, idx, true);
+
+	return success ? idx : 0;
 }
 
 static void lpm_cpuidle_s2idle(struct cpuidle_device *dev,

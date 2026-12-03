@@ -70,8 +70,8 @@ static inline void lpm_stats_cluster_exit(struct lpm_stats *stats,
 static inline void lpm_stats_cpu_enter(uint32_t index, uint64_t time)
 { }
 
-static inline void lpm_stats_cpu_exit(uint32_t index, bool success,
-							uint64_t time)
+static inline void lpm_stats_cpu_exit(uint32_t index, uint64_t time,
+							bool success)
 { }
 
 static inline void lpm_stats_suspend_enter(void)
