@@ -59,58 +59,118 @@ static int drv2624_reg_write(struct drv2624_data *pDRV2624,
 			     unsigned char reg, unsigned char val);
 static int drv2624_set_go_bit(struct drv2624_data *pDRV2624, unsigned char val);
 static int drv2624_stop(struct drv2624_data *pDRV2624);
+static int drv2624_recover(struct drv2624_data *pDRV2624);
 static unsigned char *rtp_data;
 static void drv2624_set_mode_reg(struct drv2624_data *pDRV2624, char WorkMode);
+static void haptics_set_gain_work_routine(struct work_struct *work);
 
-static void get_command_str(struct drv2624_data *pDRV2624)
+static u8 drv2624_calc_constant_rtp(struct drv2624_data *pDRV2624)
+{
+	u32 ulevel = clamp_t(int, READ_ONCE(pDRV2624->ulevel), 0, DRV2624_ULEVEL_MAX);
+	u32 gain = clamp_t(unsigned int, READ_ONCE(pDRV2624->gain), 0, 255);
+	u32 ff_gain = min_t(u16, READ_ONCE(pDRV2624->ff_gain), STRONG_MAGNITUDE);
+	u32 scaled;
+
+	if (!ulevel || !gain || !ff_gain)
+		return 0;
+
+	scaled = DIV_ROUND_CLOSEST(DRV2624_CONSTANT_GAIN * gain, DRV2624_GAIN_FULL);
+	scaled = DIV_ROUND_CLOSEST(scaled * ulevel, DRV2624_ULEVEL_MAX);
+	scaled = DIV_ROUND_CLOSEST(scaled * ff_gain, STRONG_MAGNITUDE);
+	return (u8)clamp_t(u32, scaled, 1, 0x7f);
+}
+
+static u8 drv2624_scale_signed_rtp(struct drv2624_data *pDRV2624, int raw_data)
+{
+	u32 ulevel = clamp_t(int, READ_ONCE(pDRV2624->ulevel), 0, DRV2624_ULEVEL_MAX);
+	u32 ff_gain = min_t(u16, READ_ONCE(pDRV2624->ff_gain), STRONG_MAGNITUDE);
+	s8 sample = (s8)(raw_data & 0xff);
+	int mag = abs((int)sample);
+	int scaled;
+
+	if (!sample || !ulevel || !ff_gain)
+		return 0;
+
+	scaled = DIV_ROUND_CLOSEST(mag * ulevel, DRV2624_ULEVEL_MAX);
+	scaled = DIV_ROUND_CLOSEST(scaled * ff_gain, STRONG_MAGNITUDE);
+	scaled = clamp(scaled, 1, 127);
+	return (u8)(sample < 0 ? -scaled : scaled);
+}
+
+static int drv2624_apply_ram_scale(struct drv2624_data *pDRV2624, int magnitude)
+{
+	u32 ulevel = clamp_t(int, READ_ONCE(pDRV2624->ulevel), 0, DRV2624_ULEVEL_MAX);
+	u32 mag = clamp(magnitude, 0, STRONG_MAGNITUDE);
+	u32 scale;
+	u8 rated;
+	u8 odclamp;
+	int ret;
+
+	if (!mag)
+		mag = STRONG_MAGNITUDE;
+	if (!ulevel)
+		return 0;
+
+	scale = DIV_ROUND_CLOSEST(mag * ulevel, STRONG_MAGNITUDE);
+	rated = (u8)clamp_t(u32,
+			    DIV_ROUND_CLOSEST(DRV2624_RATED_VOLTAGE_NORMAL * scale,
+					      DRV2624_ULEVEL_MAX),
+			    1, DRV2624_RATED_VOLTAGE_NORMAL);
+	odclamp = (u8)clamp_t(u32,
+			      DIV_ROUND_CLOSEST(DRV2624_ODCLAMP_NORMAL * scale,
+						DRV2624_ULEVEL_MAX),
+			      1, DRV2624_ODCLAMP_NORMAL);
+	ret = drv2624_reg_write(pDRV2624, DRV2624_REG_RATED_VOLTAGE, rated);
+	if (ret < 0)
+		return ret;
+	ret = drv2624_reg_write(pDRV2624, DRV2624_REG_OVERDRIVE_CLAMP, odclamp);
+	if (ret < 0)
+		return ret;
+	return 1;
+}
+
+static void get_command_str(struct drv2624_data *pDRV2624, unsigned int generation)
 {
 	char command = 0;
 	int nResult;
 	int pop_result = 1;
 	int data;
-	//int previous_sleeping_time = 0;
-	dev_err(pDRV2624->dev, "%s: enter\n", __func__);
-	nResult = drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, 0x0);	//clear RTP data
-	if (nResult < 0) {
-		dev_err(pDRV2624->dev, "%s %u %d\n", __func__, __LINE__,
-			nResult);
-	}
-
-	nResult = drv2624_set_go_bit(pDRV2624, GO);
-	if (nResult < 0) {
-		dev_err(pDRV2624->dev, "%s write go_bit_value filed %d\n",
-			__func__, nResult);
-	}
-
-	pDRV2624->mnVibratorPlaying = YES;
-	while (pop_result >= 0 && pDRV2624->mnVibratorPlaying == YES) {
+	dev_dbg(pDRV2624->dev, "%s: enter\n", __func__);
+	while (pDRV2624->mnVibratorPlaying == YES &&
+	       READ_ONCE(pDRV2624->request_generation) == generation) {
 		pop_result = pop_running_effect_command(&command, &data);
-		dev_err(pDRV2624->dev, "%s: command = %c, data = %d mnVibratorPlaying:%d \n",
+		if (pop_result < 0)
+			break;
+		dev_dbg(pDRV2624->dev, "%s: command = %c, data = %d mnVibratorPlaying:%d\n",
 			__func__, command, data, pDRV2624->mnVibratorPlaying);
 
 		if (command == 'w') {
 			nResult =
 			    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
-					      data);
+					      drv2624_scale_signed_rtp(pDRV2624, data));
 			if (nResult < 0) {
 				dev_err(pDRV2624->dev,
-					"%s write rtp_input_value filed %d\n",
+					"%s write rtp_input_value failed %d\n",
 					__func__, nResult);
+				break;
 			}
 		} else if (command == 'd') {
 			//nResult = drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, data);
-			usleep_range(data*1000, data*1000+50);
+			wait_event_hrtimeout(pDRV2624->request_wait,
+				READ_ONCE(pDRV2624->request_generation) != generation,
+				ms_to_ktime(data));
 		} else {
 			dev_err(pDRV2624->dev, "%s command error\n", __func__);
 			break;
 		}
 	}
 	//debug log
-	dev_err(pDRV2624->dev, "%s: pop_result = %d, mnVibratorPlaying:%d \n",
+	dev_dbg(pDRV2624->dev, "%s: pop_result = %d, mnVibratorPlaying:%d \n",
 	__func__, pop_result, pDRV2624->mnVibratorPlaying);
 
+	mutex_lock(&pDRV2624->lock);
 	drv2624_stop(pDRV2624);
-
+	mutex_unlock(&pDRV2624->lock);
 }
 
 /**
@@ -239,27 +299,24 @@ static void drv2624_disableIRQ(struct drv2624_data *pDRV2624)
 
 static int drv2624_set_go_bit(struct drv2624_data *pDRV2624, unsigned char val)
 {
-	int nResult = 0, value = 0;
-	int retry = GO_BIT_MAX_RETRY_CNT;
+	int nResult, value;
+	int retry;
+
 	val &= DRV2624_GO_BIT_MASK;
 	nResult = drv2624_reg_write(pDRV2624, DRV2624_REG_GO, val);
 	if (nResult < 0)
-		goto end;
-	mdelay(GO_BIT_CHECK_INTERVAL);
-	value = drv2624_reg_read(pDRV2624, DRV2624_REG_GO);
-	if (value < 0) {
-		nResult = value;
-		goto end;
-	}
-	dev_dbg(pDRV2624->dev, "%s, go value = %d\n", __func__, value);
-	while (((value & DRV2624_GO_BIT_MASK) != val) && (retry > 0)) {
-		value = drv2624_reg_read(pDRV2624, DRV2624_REG_GO);
-		dev_dbg(pDRV2624->dev, "%s, GO bit %d\n", __func__, value);
+		return nResult;
+	for (retry = 0; retry < GO_BIT_MAX_RETRY_CNT; retry++) {
 		mdelay(GO_BIT_CHECK_INTERVAL);
-		retry--;
+		value = drv2624_reg_read(pDRV2624, DRV2624_REG_GO);
+		if (value < 0)
+			return value;
+		if ((value & DRV2624_GO_BIT_MASK) == val)
+			return 0;
 	}
-	dev_dbg(pDRV2624->dev, "%s: pull go bit success!\n", __func__);
-end:	return nResult;
+	dev_err(pDRV2624->dev, "%s: GO bit did not become %u\n",
+		__func__, val);
+	return -ETIMEDOUT;
 }
 
 static inline int drv2624_change_mode(struct drv2624_data *pDRV2624,
@@ -449,6 +506,13 @@ static enum hrtimer_restart vibrator_timer_func(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static bool drv2624_fault_status(int status)
+{
+	return status >= 0 &&
+	       (status & (OVERCURRENT_MASK | OVERTEMPRATURE_MASK |
+			  ULVO_MASK | PRG_ERR_MASK));
+}
+
 /**
  * 1. Do work due to pDRV2624->mnWorkMode set before.
  * 2. For WORK_EFFECTSEQUENCER, WORK_CALIBRATION and WORK_DIAGNOSTIC
@@ -459,62 +523,61 @@ static void vibrator_work_routine(struct work_struct *work)
 {
 	struct drv2624_data *pDRV2624 =
 	    container_of(work, struct drv2624_data, vibrator_work);
-	unsigned char status;
 	int nResult = 0;
+	int status;
+
 	mutex_lock(&pDRV2624->lock);
-	dev_dbg(pDRV2624->dev, "%s, afer mnWorkMode=0x%x\n", __func__,
-		pDRV2624->mnWorkMode);
 	if (pDRV2624->mbIRQUsed) {
-		pDRV2624->mnIntStatus =
-		    drv2624_reg_read(pDRV2624, DRV2624_REG_STATUS);
-		if (nResult < 0)
-			goto err;
+		status = drv2624_reg_read(pDRV2624, DRV2624_REG_STATUS);
+		if (status < 0) {
+			drv2624_disableIRQ(pDRV2624);
+			nResult = drv2624_recover(pDRV2624);
+			goto out;
+		}
+		pDRV2624->mnIntStatus = status;
 		drv2624_disableIRQ(pDRV2624);
-		status = pDRV2624->mnIntStatus;
-		dev_dbg(pDRV2624->dev, "%s, status=0x%x\n", __func__,
-			pDRV2624->mnIntStatus);
 		if (status & OVERCURRENT_MASK)
-			dev_err(pDRV2624->dev,
-				"ERROR, Over Current detected!!\n");
+			dev_err(pDRV2624->dev, "ERROR, Over Current detected!!\n");
 		if (status & OVERTEMPRATURE_MASK)
-			dev_err(pDRV2624->dev,
-				"ERROR, Over Temperature detected!!\n");
+			dev_err(pDRV2624->dev, "ERROR, Over Temperature detected!!\n");
 		if (status & ULVO_MASK)
 			dev_err(pDRV2624->dev, "ERROR, VDD drop observed!!\n");
 		if (status & PRG_ERR_MASK)
 			dev_err(pDRV2624->dev, "ERROR, PRG error!!\n");
-	}
-	if (pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
-		drv2624_stop(pDRV2624);
-	} else if (pDRV2624->mnWorkMode == DRV2624_RAM_MODE) {
-		dev_err(pDRV2624->dev, "%s: read go bit\n", __func__);
-		status = drv2624_reg_read(pDRV2624, DRV2624_REG_GO);
-		if ((status < 0) || (status == STOP)
-		    || !pDRV2624->mnVibratorPlaying) {
-			dev_err(pDRV2624->dev, "%s: status error = %d\n",
-				__func__, status);
-			drv2624_set_stopflag(pDRV2624);
-		} else {
-			if (!hrtimer_active(&pDRV2624->haptics_timer)) {
-				dev_dbg(pDRV2624->dev,
-					"will check GO bit after %d ms\n",
-					GO_BIT_CHECK_INTERVAL);
-				hrtimer_start(&pDRV2624->haptics_timer,
-					      ns_to_ktime((u64)
-							  GO_BIT_CHECK_INTERVAL
-							  * NSEC_PER_MSEC),
-					      HRTIMER_MODE_REL);
-			}
+		if (drv2624_fault_status(status)) {
+			nResult = drv2624_recover(pDRV2624);
+			goto out;
 		}
 	}
-err:	mutex_unlock(&pDRV2624->lock);
+	if (pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		nResult = drv2624_stop(pDRV2624);
+		if (nResult < 0)
+			nResult = drv2624_recover(pDRV2624);
+	} else if (pDRV2624->mnWorkMode == DRV2624_RAM_MODE) {
+		status = drv2624_reg_read(pDRV2624, DRV2624_REG_GO);
+		if (status < 0) {
+			nResult = drv2624_recover(pDRV2624);
+		} else if (status == STOP || !pDRV2624->mnVibratorPlaying) {
+			drv2624_set_stopflag(pDRV2624);
+		} else if (!hrtimer_active(&pDRV2624->haptics_timer)) {
+			hrtimer_start(&pDRV2624->haptics_timer,
+				ns_to_ktime((u64)GO_BIT_CHECK_INTERVAL *
+					    NSEC_PER_MSEC),
+				HRTIMER_MODE_REL);
+		}
+	}
+out:
+	if (nResult < 0)
+		dev_err(pDRV2624->dev, "%s: controller recovery failed: %d\n",
+			__func__, nResult);
+	mutex_unlock(&pDRV2624->lock);
 }
 
 static int dev_update_f0(struct drv2624_data *pDRV2624)
 {
 	int nResult, msb, lsb;
 
-	dev_err(pDRV2624->dev, "%s: enter!\n", __func__);
+	dev_dbg(pDRV2624->dev, "%s: enter!\n", __func__);
 	msb = drv2624_reg_read(pDRV2624, DRV2624_REG_RUNNING_PERIOD_H);
 	if (msb < 0)
 		goto end;
@@ -936,7 +999,7 @@ static ssize_t drv2624_vibrator_store(struct device *dev,
 	nResult = drv2624_set_go_bit(pDRV2624, GO);
 	if (nResult < 0)
 		goto end;
-	if (pDRV2624->play.length != 0) {
+	if (nResult >= 0 && pDRV2624->play.length > 0) {
 		hrtimer_start(&pDRV2624->haptics_timer,
 			      ns_to_ktime((u64) val * NSEC_PER_MSEC),
 			      HRTIMER_MODE_REL);
@@ -998,17 +1061,89 @@ cali_save_show(struct device *dev, struct device_attribute *attr,
 	return nResult;
 }
 
+static ssize_t drv2624_ulevel_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	int ulevel = READ_ONCE(pDRV2624->ulevel);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%02x\n", ulevel);
+}
+
+static ssize_t drv2624_ulevel_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t size)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	unsigned int val = 0;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &val);
+	if (rc < 0)
+		return rc;
+	if (val > DRV2624_ULEVEL_MAX)
+		return -ERANGE;
+
+	mutex_lock(&pDRV2624->lock);
+	WRITE_ONCE(pDRV2624->ulevel, (int)val);
+	if (pDRV2624->mnVibratorPlaying == YES &&
+	    pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
+				  drv2624_calc_constant_rtp(pDRV2624));
+	}
+	mutex_unlock(&pDRV2624->lock);
+	return size;
+}
+
+static ssize_t drv2624_gain_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	unsigned int gain = READ_ONCE(pDRV2624->gain);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%02x\n", gain);
+}
+
+static ssize_t drv2624_gain_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t size)
+{
+	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
+	unsigned int val = 0;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &val);
+	if (rc < 0)
+		return rc;
+	if (val > 255)
+		return -ERANGE;
+
+	mutex_lock(&pDRV2624->lock);
+	WRITE_ONCE(pDRV2624->gain, val);
+	if (pDRV2624->mnVibratorPlaying == YES &&
+	    pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
+				  drv2624_calc_constant_rtp(pDRV2624));
+	}
+	mutex_unlock(&pDRV2624->lock);
+	return size;
+}
+
 static DEVICE_ATTR(enable, 0664, drv2624_vibrator_show, drv2624_vibrator_store);
 static DEVICE_ATTR(cali, 0664, drv2624_show, drv2624_store);
 static DEVICE_ATTR(NAME, 0664, NAME_show, NAME_store);
 static DEVICE_ATTR(Reg_wr, 0664, reg_val_show, reg_val_store);
 static DEVICE_ATTR(cali_save, 0664, cali_save_show, cali_save_store);
+static DEVICE_ATTR(ulevel, 0644, drv2624_ulevel_show, drv2624_ulevel_store);
+static DEVICE_ATTR(gain, 0644, drv2624_gain_show, drv2624_gain_store);
 static struct attribute *drv2624_vibrator_attributes[] = {
 	&dev_attr_cali.attr,
 	&dev_attr_NAME.attr,
 	&dev_attr_Reg_wr.attr,
 	&dev_attr_enable.attr,
 	&dev_attr_cali_save.attr,
+	&dev_attr_ulevel.attr,
+	&dev_attr_gain.attr,
 	NULL
 };
 
@@ -1044,9 +1179,12 @@ end:	return nResult;
 static int drv2624_playEffect(struct drv2624_data *pDRV2624)
 {
 	int nResult = 0;
-	dev_err(pDRV2624->dev, "%s;enter\n", __func__);
+	dev_dbg(pDRV2624->dev, "%s;enter\n", __func__);
 	nResult = drv2624_change_mode(pDRV2624, DRV2624_WAVE_SEQ_MODE);
 	if (nResult < 0)
+		goto end;
+	nResult = drv2624_apply_ram_scale(pDRV2624, pDRV2624->play.magnitude);
+	if (nResult <= 0)
 		goto end;
 	nResult = drv2624_set_go_bit(pDRV2624, GO);
 	if (nResult < 0) {
@@ -1095,52 +1233,17 @@ static void drv2624_set_mode_reg(struct drv2624_data *pDRV2624, char WorkMode)
 	}
 }
 
-static int drv2624_set_waveform(struct drv2624_data *pDRV2624, struct drv2624_waveform_sequencer
-				*pSequencer)
+/* A zero in the second slot terminates a one-shot RAM waveform. */
+static int drv2624_select_waveform(struct drv2624_data *chip, u8 effect)
 {
-	int nResult = 0;
-	int i = 0;
-	unsigned char loop[2] = { 0 };
-	unsigned char effects[DRV2624_SEQUENCER_SIZE] = { 0 };
-	unsigned char len = 0;
-	dev_err(pDRV2624->dev, "%s:enter\n", __func__);
-	for (i = 0; i < DRV2624_SEQUENCER_SIZE; i++) {
-		if (pSequencer->msWaveform[i].mnEffect != 0) {
-			len++;
-			if (i < 4)
-				loop[0] |= (pSequencer->msWaveform[i].mnLoop << (2 * i));
-			else
-				loop[1] |= (pSequencer->msWaveform[i].mnLoop << (2 * (i - 4)));
-			effects[i] = pSequencer->msWaveform[i].mnEffect;
-		} else
-			break;
-	}
-	dev_err(pDRV2624->dev, "%s:len =%d, effects[0] = %d\n", __func__, len,
-		effects[0]);
-	if (len == 1) {
-		nResult =
-		    drv2624_reg_write(pDRV2624, DRV2624_REG_SEQUENCER_1, /*0 */
-				      effects[0]);
-		drv2624_reg_write(pDRV2624, DRV2624_REG_SEQ_LOOP_1, loop[0]);
-		nResult = drv2624_reg_write(pDRV2624, 0x10, /*0 */ 0);
-	} else
-		nResult =
-		    drv2624_bulk_write(pDRV2624, DRV2624_REG_SEQUENCER_1,
-				       effects, len);
-	if (nResult < 0) {
-		dev_err(pDRV2624->dev, "sequence error\n");
-		goto end;
-	}
-	if (len > 1) {
-		if ((len - 1) <= 4)
-			drv2624_reg_write(pDRV2624, DRV2624_REG_SEQ_LOOP_1,
-					  loop[0]);
+	u8 sequence[] = { effect, 0 };
+	int ret;
 
-		else
-			drv2624_bulk_write(pDRV2624, DRV2624_REG_SEQ_LOOP_1,
-					   loop, 2);
-	}
-end:	return nResult;
+	ret = drv2624_bulk_write(chip, DRV2624_REG_SEQUENCER_1,
+				 sequence, sizeof(sequence));
+	if (ret < 0)
+		return ret;
+	return drv2624_reg_write(chip, DRV2624_REG_SEQ_LOOP_1, 0);
 }
 
 static int fw_chksum(const struct firmware *fw)
@@ -1512,192 +1615,85 @@ err:	if (p_kBuf != NULL)
 	return len;
 }
 
-static void upload_periodic_work_routine(struct work_struct *work)
-{
-	struct drv2624_data *pDRV2624 =
-	    container_of(work, struct drv2624_data, upload_periodic_work);
-	int nResult = 0;
-	dev_err(pDRV2624->dev, "%s:enter\n", __func__);
-	mutex_lock(&pDRV2624->lock);
-	//nResult = drv2624_stop(pDRV2624);
-	if (nResult < 0) {
-		return;
-	}
-	if ((pDRV2624->mnEffectType == FF_PERIODIC) &&
-	    (pDRV2624->mnWorkMode == DRV2624_RAM_MODE)) {
-		nResult =
-		    drv2624_set_waveform(pDRV2624,
-					 &pDRV2624->msWaveformSequencer);
-		if (nResult < 0) {
-			dev_err(pDRV2624->dev,
-				"Configurate predefined effect %d failed, nResult=%d\n",
-				pDRV2624->msWaveformSequencer.msWaveform[0].mnEffect, nResult);
-			goto End;
-		}
-	} else if ((pDRV2624->mnEffectType == FF_PERIODIC) &&
-		   (pDRV2624->mnWorkMode == DRV2624_NEW_RTP_MODE)) {
-		//nResult = set_running_effect_id(22);
-		if (nResult < 0) {
-			dev_err(pDRV2624->dev, "%s:set effect_id failed\n",
-				__func__);
-			goto End;
-		}
-
-	} else {
-		dev_err(pDRV2624->dev, "%s: effect_type(%d) not supported!\n",
-			__func__, pDRV2624->mnEffectType);
-	}
-
-	dev_dbg(pDRV2624->dev,
-		"Configurate predefined effect success, effect=%d\n",
-		pDRV2624->msWaveformSequencer.msWaveform[0].mnEffect);
-End:
-	mutex_unlock(&pDRV2624->lock);
-}
-
 static int drv2624_haptics_upload_effect(struct input_dev *dev,
-					 struct ff_effect *effect,
-					 struct ff_effect *old)
+					struct ff_effect *effect,
+					struct ff_effect *old)
 {
-	struct drv2624_data *pDRV2624 = input_get_drvdata(dev);
-	struct drv2624_constant_playinfo *play = &pDRV2624->play;
+	struct drv2624_data *chip = input_get_drvdata(dev);
+	struct drv2624_ff_effect uploaded = { };
 	u16 data[CUSTOM_DATA_LEN];
-	int nResult = 0;
-	ktime_t rem;
-	s64 time_us;
-	uint time_ms = 0;
-	dev_err(pDRV2624->dev, "%s enter function \n", __func__);
-	mutex_lock(&pDRV2624->lock);
-	/* waiting last vibration to end */
-	if (hrtimer_active(&pDRV2624->haptics_timer)) {
-		rem = hrtimer_get_remaining(&pDRV2624->haptics_timer);
-		time_us = ktime_to_us(rem);
-		dev_info(pDRV2624->dev,
-			 "%s: waiting for playing finished: %lld us\n",
-			 __func__, time_us);
-		usleep_range(time_us, time_us + 100);
-	}
-	pDRV2624->mnEffectType = effect->type;
-	dev_err(pDRV2624->dev, "%s: mnEffectType: %d\n", __func__,
-		pDRV2624->mnEffectType);
-	switch (pDRV2624->mnEffectType) {
+	int id;
+	unsigned int duration;
+	int ret = 0;
+
+	if (effect->id < 0 || effect->id >= EFFECT_MAX_NUM)
+		return -EINVAL;
+
+	mutex_lock(&chip->lock);
+	switch (effect->type) {
 	case FF_CONSTANT:
-		play->length = effect->replay.length;
-		play->rtp_input = effect->u.constant.level;
-		pDRV2624->mnWorkMode = DRV2624_RTP_MODE;
-	/***1-5-1**/
-		play->effect_id = 127;
-		dev_err(pDRV2624->dev, "%s: length(%d), level(%d)\n",
-			__func__, play->length, play->rtp_input);
+		uploaded.mode = DRV2624_RTP_MODE;
+		uploaded.play.length = effect->replay.length;
+		uploaded.play.rtp_input = effect->u.constant.level;
+		uploaded.play.effect_id = 127;
 		break;
 	case FF_PERIODIC:
-
 		if (effect->u.periodic.waveform != FF_CUSTOM) {
-			dev_err(pDRV2624->dev,
-				"Only accept custom waveforms\n");
-			nResult = -EINVAL;
-			break;
+			ret = -EINVAL;
+			goto out;
 		}
-		if (copy_from_user
-		    (data, effect->u.periodic.custom_data,
-		     sizeof(u16) * CUSTOM_DATA_LEN)) {
-			nResult = -EFAULT;
-			break;
+		if (copy_from_user(data, effect->u.periodic.custom_data, sizeof(data))) {
+			ret = -EFAULT;
+			goto out;
 		}
-		/**1-5-2**/
-		play->effect_id = data[CUSTOM_DATA_EFFECT_IDX] + 1;
-		play->magnitude = effect->u.periodic.magnitude;
-		dev_err(pDRV2624->dev, "%s: effect_id = %d, fw_effCount = %d\n",
-			__func__, play->effect_id,
-			pDRV2624->fw_header.fw_effCount);
-		if (play->effect_id > 0
-		    && play->effect_id <= pDRV2624->fw_header.fw_effCount) {
-			pDRV2624->mnWorkMode = DRV2624_RAM_MODE;
-			dev_err(pDRV2624->dev,
-				"%s: effect_id = %d, magnitude = %d\n",
-				__func__, play->effect_id, play->magnitude);
-			if ((play->effect_id < 0)
-			    || (play->effect_id >
-				pDRV2624->fw_header.fw_effCount)) {
-				dev_err(pDRV2624->dev,
-					"%s: overflow effect_id = %d, max_effect_id = %d\n",
-					__func__, play->effect_id,
-					pDRV2624->fw_header.fw_effCount);
-				nResult = -EINVAL;
-				break;
-			}
-			dev_err(pDRV2624->dev,
-				"%s upload to use effect,fw_effCount = %d\n",
-				__func__, pDRV2624->fw_header.fw_effCount);
-			memset(&pDRV2624->msWaveformSequencer, 0,
-			       sizeof(struct drv2624_waveform_sequencer));
-		/** +1 **/
-			pDRV2624->msWaveformSequencer.msWaveform[0].mnEffect =
-			    data[CUSTOM_DATA_EFFECT_IDX] + 1;
-			pDRV2624->msWaveformSequencer.msWaveform[0].mnLoop = 0;
-			pDRV2624->msWaveformSequencer.msWaveform[1].mnEffect =
-			    0;
-			pDRV2624->msWaveformSequencer.msWaveform[1].mnLoop = 0;
-		/** +1 **/
-			dev_err(pDRV2624->dev, "upload to use effect %d\n",
-				data[CUSTOM_DATA_EFFECT_IDX] + 1);
-		/**1-5-2**/
-			time_ms = pDRV2624->mnEffectTimems[data[CUSTOM_DATA_EFFECT_IDX]];
 
-			dev_err(pDRV2624->dev, "effect playing time_ms %d\n",
-				time_ms);
-			data[CUSTOM_DATA_TIMEOUT_SEC_IDX] =
-			    time_ms / MSEC_PER_SEC;
-			dev_err(pDRV2624->dev, " ram data[1] time_ms =%d\n",
-				data[CUSTOM_DATA_TIMEOUT_SEC_IDX]);
-			data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] =
-			    time_ms % MSEC_PER_SEC;;
-			dev_err(pDRV2624->dev, " ram data[2] time_ms =%d\n",
-				data[CUSTOM_DATA_TIMEOUT_MSEC_IDX]);
+		id = data[CUSTOM_DATA_EFFECT_IDX];
+		uploaded.play.effect_id = id + 1;
+		uploaded.play.magnitude = effect->u.periodic.magnitude;
+		if (id < chip->fw_header.fw_effCount &&
+		    id < ARRAY_SIZE(chip->mnEffectTimems)) {
+			/* The stock primary TICK has no timed samples. */
+			if (id == 2 && !chip->mnEffectTimems[id] &&
+			    chip->fw_header.fw_effCount > 8 && chip->mnEffectTimems[8]) {
+				id = 8;
+				uploaded.play.effect_id = id + 1;
+			}
+			uploaded.mode = DRV2624_RAM_MODE;
+			duration = chip->mnEffectTimems[id] ?: 25;
+		} else if (id < 126) {
+			int rtp_ms = rtp_get_effect_duration(id);
 
-			/*
-			 * Copy the custom data contains the play length back to
-			 * userspace so that the userspace client can wait and
-			 * send stop playing command after it's done.
-			 */
-			if (copy_to_user
-			    (effect->u.periodic.custom_data, data,
-			     sizeof(u16) * CUSTOM_DATA_LEN)) {
-				pr_info("%s copy to user failed \n", __func__);
-				nResult = -EFAULT;
-				break;
+			if (rtp_ms < 0) {
+				uploaded.mode = DRV2624_RTP_MODE;
+				uploaded.play.effect_id = 127;
+				uploaded.play.length = 25;
+				duration = 25;
+			} else {
+				uploaded.mode = DRV2624_NEW_RTP_MODE;
+				duration = rtp_ms;
 			}
-			schedule_work(&pDRV2624->upload_periodic_work);
-			break;
-		} else if (play->effect_id > pDRV2624->fw_header.fw_effCount
-			   && play->effect_id < 127) {
-			pDRV2624->mnWorkMode = DRV2624_NEW_RTP_MODE;
-			time_ms = set_running_effect_id(play->effect_id - 1);	//test
-			data[CUSTOM_DATA_TIMEOUT_SEC_IDX] = time_ms / MSEC_PER_SEC;	//300 / 1000;
-			dev_err(pDRV2624->dev, " rtp data[1] time_ms =%d\n",
-				data[CUSTOM_DATA_TIMEOUT_SEC_IDX]);
-			data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] = time_ms % MSEC_PER_SEC;	//300;
-			dev_err(pDRV2624->dev, " rtp data[2] time_ms =%d\n",
-				data[CUSTOM_DATA_TIMEOUT_MSEC_IDX]);
-			if (copy_to_user
-			    (effect->u.periodic.custom_data, data,
-			     sizeof(u16) * CUSTOM_DATA_LEN)) {
-				pr_info("%s copy to user failed \n", __func__);
-				nResult = -EFAULT;
-				break;
-			}
-			schedule_work(&pDRV2624->upload_periodic_work);
-			break;
+		} else {
+			ret = -EINVAL;
+			goto out;
+		}
+		data[CUSTOM_DATA_TIMEOUT_SEC_IDX] = duration / MSEC_PER_SEC;
+		data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] = duration % MSEC_PER_SEC;
+		if (copy_to_user(effect->u.periodic.custom_data, data, sizeof(data))) {
+			ret = -EFAULT;
+			goto out;
 		}
 		break;
 	default:
-		dev_err(pDRV2624->dev, "Unsupported effect type: %d\n",
-			effect->type);
-		break;
+		ret = -EINVAL;
+		goto out;
 	}
-	mutex_unlock(&pDRV2624->lock);
-	dev_info(pDRV2624->dev, "%s exit \n", __func__);
-	return nResult;
+
+	spin_lock_irq(&dev->event_lock);
+	chip->ff_effects[effect->id] = uploaded;
+	spin_unlock_irq(&dev->event_lock);
+out:
+	mutex_unlock(&chip->lock);
+	return ret;
 }
 
 static void config_effect_playing(struct drv2624_data *pDRV2624)
@@ -1725,38 +1721,69 @@ static void haptics_playback_work_routine(struct work_struct *work)
 	int nResult = 0;
 	struct drv2624_data *pDRV2624 =
 	    container_of(work, struct drv2624_data, haptics_playback_work);
+	struct drv2624_ff_effect requested;
+	unsigned int generation;
+	int slot;
+
 	mutex_lock(&pDRV2624->lock);
+	spin_lock_irq(&pDRV2624->input_dev->event_lock);
+	requested = pDRV2624->requested_effect;
+	slot = pDRV2624->requested_slot;
+	generation = pDRV2624->request_generation;
+	spin_unlock_irq(&pDRV2624->input_dev->event_lock);
+	/* A requeued worker may already have consumed the latest request. */
+	if (pDRV2624->handled_generation == generation)
+		goto end;
+	pDRV2624->handled_generation = generation;
 
 	nResult = drv2624_stop(pDRV2624);
 	if (nResult < 0) {
 		dev_err(pDRV2624->dev, "%s: stop failed!\n", __func__);
 		goto end;
 	}
-	dev_err(pDRV2624->dev, "%s:pDRV2624->mnWorkMode = %d\n", __func__,
+	if (slot < 0)
+		goto end;
+	pDRV2624->play = requested.play;
+	dev_dbg(pDRV2624->dev, "%s:pDRV2624->mnWorkMode = %d\n", __func__,
 		pDRV2624->mnWorkMode);
 	//config special effect playing request
 	config_effect_playing(pDRV2624);
-	switch (pDRV2624->mnWorkMode) {
+	switch (requested.mode) {
 	case DRV2624_RAM_MODE:
-		dev_err(pDRV2624->dev, "%s:DRV2624_RAM_MODE enter\n", __func__);
+		dev_dbg(pDRV2624->dev, "%s:DRV2624_RAM_MODE enter\n", __func__);
+		nResult = drv2624_select_waveform(pDRV2624, requested.play.effect_id);
+		if (nResult < 0)
+			goto end;
 		nResult = drv2624_playEffect(pDRV2624);
 		if ((nResult >= 0) && pDRV2624->mbIRQUsed) {
 			drv2624_enableIRQ(pDRV2624, NO);
 		}
 		break;
 	case DRV2624_NEW_RTP_MODE:
+		nResult = set_running_effect_id(requested.play.effect_id - 1);
+		if (nResult < 0)
+			goto end;
 		pDRV2624->play.length = 0;
 		pDRV2624->mnWorkMode = DRV2624_RTP_MODE;
-		nResult =
-			drv2624_change_mode(pDRV2624, DRV2624_RTP_MODE);
-		dev_err(pDRV2624->dev, "%s:FF_PERIODIC mode = 0x%x\n",
-			__func__, pDRV2624->mnWorkMode);
-		//logtime vibration unlock to allow stopping
+		nResult = drv2624_change_mode(pDRV2624, DRV2624_RTP_MODE);
+		if (nResult < 0)
+			goto end;
+		nResult = drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, 0);
+		if (nResult < 0)
+			goto end;
+		nResult = drv2624_set_go_bit(pDRV2624, GO);
+		if (nResult < 0) {
+			/* A failed readback can still leave GO set in hardware. */
+			drv2624_set_go_bit(pDRV2624, STOP);
+			goto end;
+		}
+		pDRV2624->mnVibratorPlaying = YES;
+		/* Erase can now stop the running stream while its delays execute. */
 		mutex_unlock(&pDRV2624->lock);
-		get_command_str(pDRV2624);
+		get_command_str(pDRV2624, generation);
 		goto exit;
 	case DRV2624_RTP_MODE:
-		dev_err(pDRV2624->dev, "%s enter effect.length(%d) \n",
+		dev_dbg(pDRV2624->dev, "%s enter effect.length(%d) \n",
 			__func__, pDRV2624->play.length);
 		if (pDRV2624->play.length <= 0) {
 			goto end;
@@ -1768,8 +1795,14 @@ static void haptics_playback_work_routine(struct work_struct *work)
 				nResult);
 			break;
 		}
-		nResult =
-		    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, DRV2624_CONSTANT_GAIN);
+		{
+			u8 rtp_val = drv2624_calc_constant_rtp(pDRV2624);
+
+			if (!rtp_val)
+				goto end;
+			nResult =
+			    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, rtp_val);
+		}
 		if (nResult < 0)
 			break;
 		nResult = drv2624_set_go_bit(pDRV2624, GO);
@@ -1784,88 +1817,77 @@ static void haptics_playback_work_routine(struct work_struct *work)
 			pDRV2624->mnWorkMode);
 		break;
 	}
-	if (pDRV2624->play.length != 0) {
+	if (nResult >= 0 && pDRV2624->play.length > 0) {
 		hrtimer_start(&pDRV2624->haptics_timer,
 			      ns_to_ktime((u64) pDRV2624->play.length *
 					  NSEC_PER_MSEC), HRTIMER_MODE_REL);
 	}
-end:	mutex_unlock(&pDRV2624->lock);
+end:	if (nResult < 0) {
+		dev_err(pDRV2624->dev, "%s: playback failed, resetting controller\n",
+			__func__);
+		drv2624_recover(pDRV2624);
+	}
+	mutex_unlock(&pDRV2624->lock);
 exit: 	dev_dbg(pDRV2624->dev, "%s: exit\n", __func__);
 }
 
 static int drv2624_haptics_playback(struct input_dev *dev, int effect_id,
 				    int val)
 {
-	struct drv2624_data *pDRV2624 = input_get_drvdata(dev);
-	int nResult = 0;
-	dev_err(pDRV2624->dev, "%s: effect_id(%d) val(%d)\n",
-		__func__, effect_id, val);
-	dev_err(pDRV2624->dev, "%s: mnEffectType(%d) WorkMode(%d)\n",
-		__func__, pDRV2624->mnEffectType, pDRV2624->mnWorkMode);
-	if (val <= 0) {
-		dev_err(pDRV2624->dev, "%s: return as value <= 0 \n", __func__);
+	struct drv2624_data *chip = input_get_drvdata(dev);
+
+	if (effect_id < 0 || effect_id >= EFFECT_MAX_NUM)
+		return -EINVAL;
+	if (val <= 0 && effect_id != chip->requested_slot)
 		return 0;
-	}
-	if ((pDRV2624->mnEffectType == FF_CONSTANT)
-	    && (pDRV2624->mnWorkMode == DRV2624_RTP_MODE)) {
-		pDRV2624->mnWorkMode = DRV2624_RTP_MODE;
-		if (hrtimer_active(&pDRV2624->haptics_timer))
-			hrtimer_cancel(&pDRV2624->haptics_timer);
-		schedule_work(&pDRV2624->haptics_playback_work);
-	} else if ((pDRV2624->mnEffectType == FF_PERIODIC) &&
-		   (pDRV2624->mnWorkMode == DRV2624_RAM_MODE)) {
-		schedule_work(&pDRV2624->haptics_playback_work);
-	} else if ((pDRV2624->mnEffectType == FF_PERIODIC) &&
-		   (pDRV2624->mnWorkMode == DRV2624_NEW_RTP_MODE)) {
-		schedule_work(&pDRV2624->haptics_playback_work);
+
+	/* The input core holds event_lock across this callback. */
+	if (val > 0) {
+		chip->requested_effect = chip->ff_effects[effect_id];
+		chip->requested_slot = effect_id;
 	} else {
-		dev_err(pDRV2624->dev, "%s: effect_type(%d) not supported!\n",
-			__func__, pDRV2624->mnEffectType);
+		chip->requested_slot = -1;
 	}
-	return nResult;
+	WRITE_ONCE(chip->request_generation, chip->request_generation + 1);
+	wake_up(&chip->request_wait);
+	schedule_work(&chip->haptics_playback_work);
+	return 0;
 }
 
 static int drv2624_haptics_erase(struct input_dev *dev, int effect_id)
 {
-	struct drv2624_data *pDRV2624 = input_get_drvdata(dev);
-	struct drv2624_constant_playinfo *play = &pDRV2624->play;
-	int nResult = 0;
-	dev_err(pDRV2624->dev, "%s enter\n", __func__);
-	mutex_lock(&pDRV2624->lock);
-	play->length = 0;
-	pDRV2624->mnEffectType = 0;
-	nResult = drv2624_stop(pDRV2624);
-	if (nResult < 0)
-		dev_err(pDRV2624->dev, "failed to stop vibrator: %d\n",
-			nResult);
-	mutex_unlock(&pDRV2624->lock);
-	return nResult;
+	struct drv2624_data *chip = input_get_drvdata(dev);
+
+	if (effect_id < 0 || effect_id >= EFFECT_MAX_NUM)
+		return -EINVAL;
+	/* The input core already stopped this slot before invoking erase. */
+	spin_lock_irq(&dev->event_lock);
+	memset(&chip->ff_effects[effect_id], 0, sizeof(chip->ff_effects[effect_id]));
+	spin_unlock_irq(&dev->event_lock);
+	return 0;
 }
 
-/* NOTE: gain range: 0 ~ 0x7f*/
+static void haptics_set_gain_work_routine(struct work_struct *work)
+{
+	struct drv2624_data *pDRV2624 =
+	    container_of(work, struct drv2624_data, haptics_set_gain_work);
+
+	mutex_lock(&pDRV2624->lock);
+	if (pDRV2624->mnVibratorPlaying == YES &&
+	    pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+		drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
+				  drv2624_calc_constant_rtp(pDRV2624));
+	}
+	mutex_unlock(&pDRV2624->lock);
+}
+
+/* NOTE: FF_GAIN from VibratorOL ranges 0 ~ STRONG_MAGNITUDE (0x7fff). */
 static void drv2624_haptics_set_gain(struct input_dev *dev, u16 gain)
 {
 	struct drv2624_data *pDRV2624 = input_get_drvdata(dev);
-#if 0
-	struct drv2624_constant_playinfo *play = &pDRV2624->play;
-	if (gain == 0)
-		return;
 
-	else if (gain > 0x7f)
-		gain = 0x7f;
-	/*
-	   play->rtp_input =
-	   (gain - LIGHT_MAGNITUDE) * 255 / (STRONG_MAGNITUDE -
-	   LIGHT_MAGNITUDE);
-	 */
-	play->rtp_input = gain;
-	dev_dbg(pDRV2624->dev, "upload constant effect, rtp_input=%d\n",
-		play->rtp_input);
-	dev_dbg(pDRV2624->dev, "enter drv264_reg_write rtp_input\n");
-	//schedule_work(&pDRV2624->haptics_set_gain_work);
-#endif
-	dev_err(pDRV2624->dev, "%s: enter\n", __func__);
-
+	WRITE_ONCE(pDRV2624->ff_gain, min_t(u16, gain, STRONG_MAGNITUDE));
+	schedule_work(&pDRV2624->haptics_set_gain_work);
 }
 
 static struct file_operations fops = {
@@ -1916,8 +1938,8 @@ static int Haptics_init(struct drv2624_data *pDRV2624)
 	pDRV2624->stop_timer.function = vibrator_rtp_stop_timer;
 #endif
 	INIT_WORK(&pDRV2624->vibrator_work, vibrator_work_routine);
-	INIT_WORK(&pDRV2624->upload_periodic_work,
-		  upload_periodic_work_routine);
+	pDRV2624->requested_slot = -1;
+	init_waitqueue_head(&pDRV2624->request_wait);
 	INIT_WORK(&pDRV2624->haptics_playback_work,
 		  haptics_playback_work_routine);
 #ifndef DELAY_BOOT_CALIB
@@ -1926,7 +1948,6 @@ static int Haptics_init(struct drv2624_data *pDRV2624)
 #endif
 	//INIT_WORK(&pDRV2624->haptics_set_gain_work,
 	//         haptics_set_gain_work_routine);
-	mutex_init(&pDRV2624->lock);
 	return 0;
 }
 
@@ -2008,8 +2029,8 @@ static void drv2624_init(struct drv2624_data *pDRV2624)
 static irqreturn_t drv2624_irq_handler(int irq, void *dev_id)
 {
 	struct drv2624_data *pDRV2624 = (struct drv2624_data *)dev_id;
-	dev_err(pDRV2624->dev, "%s: enter\n", __func__);
-	pDRV2624->mnWorkMode |= WORK_IRQ;
+	dev_dbg(pDRV2624->dev, "%s: enter\n", __func__);
+	/* mnWorkMode is an enum, not a WORK_* bitmask. */
 	schedule_work(&pDRV2624->vibrator_work);
 	return IRQ_HANDLED;
 }
@@ -2140,6 +2161,45 @@ static int drv2624_hw_reset(struct drv2624_data *pDRV2624)
 	return nResult;
 }
 
+static int drv2624_recover(struct drv2624_data *pDRV2624)
+{
+	int fwsize = pDRV2624->fw_header.fw_size -
+		     sizeof(struct drv2624_fw_header);
+	int id, i, ret;
+
+	drv2624_disableIRQ(pDRV2624);
+	if (hrtimer_active(&pDRV2624->haptics_timer))
+		hrtimer_cancel(&pDRV2624->haptics_timer);
+	drv2624_set_stopflag(pDRV2624);
+	ret = drv2624_hw_reset(pDRV2624);
+	if (ret < 0)
+		return ret;
+	id = drv2624_reg_read(pDRV2624, DRV2624_REG_ID);
+	if (id < 0)
+		return id;
+	if (id != pDRV2624->mnDeviceID)
+		return -ENODEV;
+	drv2624_init(pDRV2624);
+	if (pDRV2624->fw_header.fw_magic != DRV2624_MAGIC)
+		return 0;
+	if (fwsize <= 0 || fwsize > DRV2624_RAM_SIZE)
+		return -EINVAL;
+	ret = drv2624_reg_write(pDRV2624, DRV2624_REG_RAM_ADDR_UPPER, 0);
+	if (ret < 0)
+		return ret;
+	ret = drv2624_reg_write(pDRV2624, DRV2624_REG_RAM_ADDR_LOWER, 0);
+	if (ret < 0)
+		return ret;
+	for (i = 0; i < fwsize; i++) {
+		ret = drv2624_reg_write(pDRV2624, DRV2624_REG_RAM_DATA,
+					pDRV2624->mnFwRam[i]);
+		if (ret < 0)
+			return ret;
+	}
+	pDRV2624->mnWorkMode = DRV2624_RTP_MODE;
+	return 0;
+}
+
 static int drv2624_i2c_probe(struct i2c_client *client,
 			     const struct i2c_device_id *id)
 {
@@ -2199,6 +2259,12 @@ static int drv2624_i2c_probe(struct i2c_client *client,
 		drv2624_hw_reset(pDRV2624);
 	}
 	mutex_init(&pDRV2624->dev_lock);
+	mutex_init(&pDRV2624->lock);
+	pDRV2624->ulevel = DRV2624_ULEVEL_MAX;
+	pDRV2624->gain = DRV2624_GAIN_FULL;
+	pDRV2624->ff_gain = STRONG_MAGNITUDE;
+	INIT_WORK(&pDRV2624->haptics_set_gain_work,
+		  haptics_set_gain_work_routine);
 	nResult = drv2624_reg_read(pDRV2624, DRV2624_REG_ID);
 	if (nResult != 0x3)
 		goto exit_gpio_request_failed1;
@@ -2246,11 +2312,7 @@ static int drv2624_i2c_probe(struct i2c_client *client,
 		dev_err(&client->dev, "Failed to allocate input device_node\n");
 		goto destroy_mutex;
 	}
-#ifndef CONFIG_ARCH_QCOM
-	pDRV2624->input_dev->name = "drv2624:haptics";
-#else
 	pDRV2624->input_dev->name = "qcom-hv-haptics";
-#endif
 	pDRV2624->input_dev->close = drv2624_close;
 	input_set_drvdata(pDRV2624->input_dev, pDRV2624);
 	input_set_capability(pDRV2624->input_dev, EV_FF, FF_RUMBLE);
@@ -2350,6 +2412,7 @@ static int drv2624_i2c_remove(struct i2c_client *client)
 		gpio_free(pDRV2624->msPlatData.mnGpioNRST);
 	if (pDRV2624->msPlatData.mnGpioINT)
 		gpio_free(pDRV2624->msPlatData.mnGpioINT);
+	cancel_work_sync(&pDRV2624->haptics_set_gain_work);
 	misc_deregister(&drv2624_misc);
 	input_ff_destroy(pDRV2624->input_dev);
 	mutex_destroy(&pDRV2624->lock);
@@ -2368,6 +2431,7 @@ static int __maybe_unused drv2624_suspend(struct device *dev)
 {
 	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
 	dev_dbg(pDRV2624->dev, "%s enter!\n", __func__);
+	cancel_work_sync(&pDRV2624->haptics_set_gain_work);
 	mutex_lock(&pDRV2624->lock);
 	if (hrtimer_active(&pDRV2624->haptics_timer)
 	    || pDRV2624->mnVibratorPlaying) {
@@ -2386,7 +2450,7 @@ static int __maybe_unused drv2624_suspend(struct device *dev)
 static int __maybe_unused drv2624_resume(struct device *dev)
 {
 	struct drv2624_data *pDRV2624 = dev_get_drvdata(dev);
-	dev_err(pDRV2624->dev, "%s enter!\n", __func__);
+	dev_dbg(pDRV2624->dev, "%s enter!\n", __func__);
 	mutex_lock(&pDRV2624->lock);
 
 	/*** 1-7-1 set device to active mode

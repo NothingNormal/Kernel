@@ -1293,7 +1293,7 @@ static inline void dump_reg(struct smb_charger *chg, u16 addr,
 
 	if (NULL == name) {
 		strlcat(log, "\n", sizeof(log));
-		printk(log);
+		printk("%s", log);
 		return;
 	}
 
@@ -1712,7 +1712,7 @@ int smblib_set_icl_current(struct smb_charger *chg, int icl_ua)
 	bool suspend = (icl_ua <= USBIN_25MA);
 	union power_supply_propval pval = {0, };
 
-	smblib_err(chg, "set icl current = %d\n", icl_ua);
+	smblib_dbg(chg, PR_MISC, "set icl current = %d\n", icl_ua);
 
 
 	if (suspend)
@@ -2370,6 +2370,12 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 		return rc;
 	}
 
+	if (chg->chg_disable_votable &&
+	    get_client_vote(chg->chg_disable_votable, BYPASS_VOTER)) {
+		val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
 	rc = smblib_get_prop_batt_health(chg, &pval);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't get batt health rc=%d\n", rc);
@@ -2677,19 +2683,10 @@ int smblib_get_prop_batt_charge_done(struct smb_charger *chg,
 int smblib_get_prop_battery_charging_enabled(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
-	int rc;
-	u8 reg;
+	if (!chg->chg_disable_votable)
+		return -EINVAL;
 
-	rc = smblib_read(chg, CHARGING_ENABLE_CMD_REG, &reg);
-	if (rc < 0) {
-		smblib_err(chg,
-			"Couldn't read battery CHARGING_ENABLE_CMD rc=%d\n",
-			rc);
-		return rc;
-	}
-
-	reg = reg & CHARGING_ENABLE_CMD_BIT;
-	val->intval = (reg == CHARGING_ENABLE_CMD_BIT);
+	val->intval = !get_client_vote(chg->chg_disable_votable, BYPASS_VOTER);
 	return 0;
 }
 
@@ -2702,7 +2699,7 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 {
 	int rc;
 
-	dump_stack();
+	smblib_dbg(chg, PR_MISC, "input_suspend=%d\n", val->intval);
 
 	/* vote 0mA when suspended */
 	rc = vote(chg->usb_icl_votable, USER_VOTER, (bool)val->intval, 0);
@@ -2989,32 +2986,44 @@ static int smblib_therm_charging(struct smb_charger *chg)
 int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 			  const union power_supply_propval *val)
 {
-  int rc;
+	bool disable = !val->intval;
+	int rc;
 
-  smblib_dbg(chg, PR_MISC, "%s intval= %x\n",__FUNCTION__,val->intval);
+	if (!chg->chg_disable_votable)
+		return -EINVAL;
 
-  if (1 == val->intval) {
-	  rc = smblib_masked_write(chg, CHARGING_ENABLE_CMD_REG,
-		  CHARGING_ENABLE_CMD_BIT,CHARGING_ENABLE_CMD_BIT);
-	  if (rc < 0) {
-		  smblib_err(chg, "Couldn't enable charging rc=%d\n",
-					  rc);
-		  return rc;
-	  }
-  }
-  else if (0 == val->intval) {
-	  rc = smblib_masked_write(chg, CHARGING_ENABLE_CMD_REG,
-		  CHARGING_ENABLE_CMD_BIT,0);
-	  if (rc < 0) {
-		  smblib_err(chg, "Couldn't disable charging rc=%d\n",
-					  rc);
-		  return rc;
-	  }
-  }
-  else
-	  smblib_err(chg, "Couldn't disable charging rc=%d\n",rc);
+	smblib_dbg(chg, PR_MISC, "%s intval=%d (bypass=%d)\n",
+		__func__, val->intval, disable);
 
-  return 0;
+	if (!chg->cp_disable_votable)
+		chg->cp_disable_votable = find_votable("CP_DISABLE");
+	if (chg->cp_disable_votable) {
+		rc = vote(chg->cp_disable_votable, BYPASS_VOTER, disable, 0);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't vote CP_DISABLE BYPASS_VOTER=%d rc=%d\n",
+				disable, rc);
+	}
+
+	if (chg->pl_disable_votable) {
+		rc = vote(chg->pl_disable_votable, BYPASS_VOTER, disable, 0);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't vote PL_DISABLE BYPASS_VOTER=%d rc=%d\n",
+				disable, rc);
+	}
+
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, disable, 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't vote CHG_DISABLE BYPASS_VOTER=%d rc=%d\n",
+			disable, rc);
+		return rc;
+	}
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+	if (chg->usb_psy)
+		power_supply_changed(chg->usb_psy);
+
+	return 0;
 }
 
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
@@ -3142,7 +3151,7 @@ static int smblib_dp_pulse(struct smb_charger *chg)
 {
 	int rc;
 
-	smblib_err(chg, "dp_pulse entry\n");
+	smblib_dbg(chg, PR_MISC, "dp_pulse entry\n");
 	/* QC 3.0 increment */
 	rc = smblib_masked_write(chg, CMD_HVDCP_2_REG, SINGLE_INCREMENT_BIT,
 			SINGLE_INCREMENT_BIT);
@@ -3157,7 +3166,7 @@ static int smblib_dm_pulse(struct smb_charger *chg)
 {
 	int rc;
 
-	smblib_err(chg, "dm_pulse entry\n");
+	smblib_dbg(chg, PR_MISC, "dm_pulse entry\n");
 	/* QC 3.0 decrement */
 	rc = smblib_masked_write(chg, CMD_HVDCP_2_REG, SINGLE_DECREMENT_BIT,
 			SINGLE_DECREMENT_BIT);
@@ -3273,7 +3282,7 @@ int smblib_dp_dm(struct smb_charger *chg, int val)
 	/* if raise_vbus work is running, ignore dp_dm pulses */
 	if (chg->raise_vbus_to_detect)
 		return rc;
-	smblib_err(chg, "smblib_dp_dm val=%d\n", val);
+	smblib_dbg(chg, PR_MISC, "smblib_dp_dm val=%d\n", val);
 	switch (val) {
 	case POWER_SUPPLY_DP_DM_DP_PULSE:
 		/*
@@ -4472,6 +4481,7 @@ int smblib_get_prop_typec_power_role(struct smb_charger *chg,
 		   ctrl);
 
 	if (ctrl & TYPEC_DISABLE_CMD_BIT) {
+		chg->power_role = POWER_SUPPLY_TYPEC_PR_NONE;
 		val->intval = POWER_SUPPLY_TYPEC_PR_NONE;
 		return rc;
 	}
@@ -5138,6 +5148,24 @@ int smblib_set_prop_typec_power_role(struct smb_charger *chg,
 		return 0;
 	}
 
+	switch (val->intval) {
+	case POWER_SUPPLY_TYPEC_PR_NONE:
+		power_role = TYPEC_DISABLE_CMD_BIT;
+		break;
+	case POWER_SUPPLY_TYPEC_PR_DUAL:
+		power_role = chg->typec_try_mode;
+		break;
+	case POWER_SUPPLY_TYPEC_PR_SINK:
+		power_role = EN_SNK_ONLY_BIT;
+		break;
+	case POWER_SUPPLY_TYPEC_PR_SOURCE:
+		power_role = EN_SRC_ONLY_BIT;
+		break;
+	default:
+		smblib_err(chg, "power role %d not supported\n", val->intval);
+		return -EINVAL;
+	}
+
 	typec_mode = smblib_get_prop_typec_mode(chg);
 	if (typec_mode >= POWER_SUPPLY_TYPEC_SINK &&
 			typec_mode <= POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER)
@@ -5174,24 +5202,6 @@ int smblib_set_prop_typec_power_role(struct smb_charger *chg,
 
 	chg->pr_lock_in_progress = is_pr_lock;
 	spin_unlock(&chg->typec_pr_lock);
-
-	switch (val->intval) {
-	case POWER_SUPPLY_TYPEC_PR_NONE:
-		power_role = TYPEC_DISABLE_CMD_BIT;
-		break;
-	case POWER_SUPPLY_TYPEC_PR_DUAL:
-		power_role = chg->typec_try_mode;
-		break;
-	case POWER_SUPPLY_TYPEC_PR_SINK:
-		power_role = EN_SNK_ONLY_BIT;
-		break;
-	case POWER_SUPPLY_TYPEC_PR_SOURCE:
-		power_role = EN_SRC_ONLY_BIT;
-		break;
-	default:
-		smblib_err(chg, "power role %d not supported\n", val->intval);
-		return -EINVAL;
-	}
 
 	rc = smblib_masked_write(chg, TYPE_C_MODE_CFG_REG,
 				TYPEC_POWER_ROLE_CMD_MASK | TYPEC_TRY_MODE_MASK,
@@ -6334,7 +6344,8 @@ irqreturn_t usb_plugin_irq_handler(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
-	printk("[PMIC_DEBUG][%s]: pd_hard_reset=%d\n", __func__, chg->pd_hard_reset);
+
+	smblib_dbg(chg, PR_INTERRUPT, "pd_hard_reset=%d\n", chg->pd_hard_reset);
 	if (chg->pd_hard_reset)
 		smblib_usb_plugin_hard_reset_locked(chg);
 	else
@@ -8155,7 +8166,7 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 	if (rc < 0)
 		return;
 
-	pr_err("input_present: %d\n", input_present);
+	pr_debug("input_present: %d\n", input_present);
 	if (input_present == INPUT_NOT_PRESENT) {
 		if (is_client_vote_enabled(chg->fv_votable,
 						SIX_PIN_VFLOAT_VOTER))
@@ -8167,7 +8178,7 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 	}
 
 	if (chg->start_step_vbat >= VBAT_FOR_STEP_MIN_UV) {
-		pr_err("start step vbat is too high, no need do step charge\n");
+		pr_debug("start step vbat is too high, no need do step charge\n");
 		return;
 	}
 
@@ -8216,7 +8227,7 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 			chg->high_vbat_fcc_step += HIGH_VBAT_FCC_UA;
 		chg->taper_ibat_hv_step = TAPER_IBAT_HIGH_TRH_HYS_UA;
 		vote(chg->fcc_votable, HIGH_VBAT_VOTER, true, chg->high_vbat_fcc_step);
-		pr_err("six_pin_work high: main_charge_type: %d, index_vfloat: %d, high_vbat_fcc_step: %d\n",
+		pr_debug("six_pin_work high: main_charge_type: %d, index_vfloat: %d, high_vbat_fcc_step: %d\n",
 				main_charge_type, chg->index_vfloat, chg->high_vbat_fcc_step);
 		interval_ms = STEP_CHG_DELAYED_HIGH_MONITOR_MS;
 		schedule_delayed_work(&chg->six_pin_batt_step_chg_work,
@@ -8243,7 +8254,7 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 	} else {
 		taper_ibat_step = TAPER_IBAT_TRH_HYS_UA;
 	}
-	pr_err("six_pin_work: taper_ibat_step = %d, taper_ibat_hv_step = %d\n",
+	pr_debug("six_pin_work: taper_ibat_step = %d, taper_ibat_hv_step = %d\n",
 			taper_ibat_step, chg->taper_ibat_hv_step);
 
 	if ((main_charge_type == POWER_SUPPLY_CHARGE_TYPE_TAPER)
@@ -8274,8 +8285,10 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 	}
 
 	if (drop_fcc_enable && !chg->health_not_good &&
+		chg->index_vfloat >= 0 &&
+		chg->index_vfloat < MAX_STEP_ENTRIES - 1 &&
 		(current_fcc >= chg->six_pin_step_cfg[chg->index_vfloat + 1].fcc_step_ua
-		+ TAPER_IBAT_TRH_HYS_UA) && (chg->index_vfloat < (MAX_STEP_ENTRIES - 1))) {
+		+ TAPER_IBAT_TRH_HYS_UA)) {
 		if (chg->taper_ibat_hv_step)
 			vote(chg->fcc_votable, HIGH_VBAT_VOTER,
 					true, (current_fcc - chg->taper_ibat_hv_step));
@@ -8283,8 +8296,10 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 			vote(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER,
 					true, (current_fcc - taper_ibat_step));
 	} else if (drop_fcc_enable && !chg->health_not_good &&
+		chg->index_vfloat >= 0 &&
+		chg->index_vfloat < MAX_STEP_ENTRIES - 1 &&
 		(current_fcc < chg->six_pin_step_cfg[chg->index_vfloat + 1].fcc_step_ua
-		+ TAPER_IBAT_TRH_HYS_UA) && (chg->index_vfloat < (MAX_STEP_ENTRIES - 1))) {
+		+ TAPER_IBAT_TRH_HYS_UA)) {
 		step_cfg_enable = true;
 		set_fcc_fv_enable = true;
 	} else {
@@ -8298,7 +8313,7 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 	else
 		interval_ms = STEP_CHG_DELAYED_MONITOR_MS;
 
-	pr_err("six_pin_work: main_charge_type: %d, index_vfloat: %d, current_fcc: %d\n",
+	pr_debug("six_pin_work: main_charge_type: %d, index_vfloat: %d, current_fcc: %d\n",
 				main_charge_type, chg->index_vfloat, current_fcc);
 
 	schedule_delayed_work(&chg->six_pin_batt_step_chg_work,
@@ -9564,10 +9579,6 @@ int smblib_init(struct smb_charger *chg)
 
 		chg->bms_psy = power_supply_get_by_name("bms");
 
-		if (board_33w_supported) {
-		chg->batt_verify_psy = power_supply_get_by_name("batt_verify");
-		}
-
 		if (chg->sec_pl_present) {
 			chg->pl.psy = power_supply_get_by_name("parallel");
 			if (chg->pl.psy) {
@@ -9660,8 +9671,13 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->role_reversal_check);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
 		power_supply_unreg_notifier(&chg->nb);
-		smblib_destroy_votables(chg);
+		/*
+		 * Stop the step-chg notifier and worker before its votables
+		 * disappear; otherwise a late notification can vote on a
+		 * freed votable.
+		 */
 		qcom_step_chg_deinit();
+		smblib_destroy_votables(chg);
 		qcom_batt_deinit();
 		break;
 	case PARALLEL_SLAVE:

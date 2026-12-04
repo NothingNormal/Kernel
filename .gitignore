@@ -48,6 +48,8 @@ modules.builtin
 /tags
 /TAGS
 /linux
+/AnyKernel/
+/out/
 /vmlinux
 /vmlinux.32
 /vmlinux-gdb.py
@@ -88,7 +90,10 @@ arch/*/include/generated
 patches-*
 
 # quilt's files
-patches
+/patches/*
+!/patches/kazesu-4.14-complete/
+!/patches/kazesu-4.14-complete/*.patch
+!/patches/kazesu-4.14-complete/modules/*.patch
 series
 
 # cscope files
@@ -129,3 +134,14 @@ kernel/configs/android-*.cfg
 #Ignoring Android.bp link file
 #
 Android.bp
+
+#
+# Keep CI workflows tracked: the ".*" rule above ignores dotfiles
+#
+!.github/
+
+#
+# BakaSU driver checkout: drivers/kernelsu is a symlink to KernelSU/kernel,
+# and the clone is made by build.sh / CI, so it must never be committed.
+#
+/KernelSU/

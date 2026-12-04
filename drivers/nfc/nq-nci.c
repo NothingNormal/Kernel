@@ -51,6 +51,7 @@ MODULE_DEVICE_TABLE(of, msm_match_table);
 struct nqx_dev {
 	wait_queue_head_t	read_wq;
 	struct	mutex		read_mutex;
+	struct mutex		write_mutex;
 	struct	mutex		dev_ref_mutex;
 	struct	i2c_client	*client;
 	dev_t			devno;
@@ -68,6 +69,8 @@ struct nqx_dev {
 	bool			nfc_ven_enabled;
 	/* NFC_IRQ state */
 	bool			irq_enabled;
+	bool			read_stopped;
+	atomic_t		read_generation;
 	/* NFC_IRQ wake-up state */
 	bool			irq_wake_up;
 	spinlock_t		irq_enabled_lock;
@@ -159,7 +162,7 @@ static int is_data_available_for_read(struct nqx_dev *nqx_dev)
 
 	nqx_enable_irq(nqx_dev);
 	ret = wait_event_interruptible_timeout(nqx_dev->read_wq,
-		!nqx_dev->irq_enabled, msecs_to_jiffies(MAX_IRQ_WAIT_TIME));
+		!READ_ONCE(nqx_dev->irq_enabled), msecs_to_jiffies(MAX_IRQ_WAIT_TIME));
 	return ret;
 }
 
@@ -170,6 +173,7 @@ static ssize_t nfc_read(struct file *filp, char __user *buf,
 	unsigned char *tmp = NULL;
 	int ret;
 	int irq_gpio_val = 0;
+	int generation;
 
 	if (!nqx_dev) {
 		ret = -ENODEV;
@@ -182,7 +186,15 @@ static ssize_t nfc_read(struct file *filp, char __user *buf,
 	dev_dbg(&nqx_dev->client->dev, "%s : reading %zu bytes.\n",
 			__func__, count);
 
-	mutex_lock(&nqx_dev->read_mutex);
+	generation = atomic_read(&nqx_dev->read_generation);
+	ret = mutex_lock_interruptible(&nqx_dev->read_mutex);
+	if (ret)
+		return ret;
+	if (READ_ONCE(nqx_dev->read_stopped) ||
+	    generation != atomic_read(&nqx_dev->read_generation)) {
+		ret = -EINTR;
+		goto err;
+	}
 
 	irq_gpio_val = gpio_get_value(nqx_dev->irq_gpio);
 	if (irq_gpio_val == 0) {
@@ -194,17 +206,17 @@ static ssize_t nfc_read(struct file *filp, char __user *buf,
 		}
 		while (1) {
 			ret = 0;
-			if (!nqx_dev->irq_enabled) {
-				nqx_dev->irq_enabled = true;
-				enable_irq(nqx_dev->client->irq);
-			}
+			nqx_enable_irq(nqx_dev);
 			if (!gpio_get_value(nqx_dev->irq_gpio)) {
 				ret = wait_event_interruptible(nqx_dev->read_wq,
-					!nqx_dev->irq_enabled);
+					!READ_ONCE(nqx_dev->irq_enabled) ||
+					generation != atomic_read(&nqx_dev->read_generation));
 			}
+			nqx_disable_irq(nqx_dev);
+			if (generation != atomic_read(&nqx_dev->read_generation))
+				ret = -EINTR;
 			if (ret)
 				goto err;
-			nqx_disable_irq(nqx_dev);
 
 			if (gpio_get_value(nqx_dev->irq_gpio))
 				break;
@@ -282,6 +294,7 @@ static ssize_t nfc_write(struct file *filp, const char __user *buf,
 		goto out;
 	}
 
+	mutex_lock(&nqx_dev->write_mutex);
 	retry_cnt = 0;
 	while (retry_cnt < MAX_RETRY_COUNT &&
 			(ret = i2c_master_send(nqx_dev->client, tmp, count)) != count) {
@@ -305,6 +318,7 @@ static ssize_t nfc_write(struct file *filp, const char __user *buf,
 #endif
 	usleep_range(1000, 1100);
 out_free:
+	mutex_unlock(&nqx_dev->write_mutex);
 	kfree(tmp);
 out:
 	return ret;
@@ -326,6 +340,7 @@ static int nqx_standby_write(struct nqx_dev *nqx_dev,
 	int ret = -EINVAL;
 	int retry_cnt;
 
+	mutex_lock(&nqx_dev->write_mutex);
 	for (retry_cnt = 1; retry_cnt <= MAX_RETRY_COUNT; retry_cnt++) {
 		ret = i2c_master_send(nqx_dev->client, buf, len);
 		if (ret < 0) {
@@ -336,6 +351,7 @@ static int nqx_standby_write(struct nqx_dev *nqx_dev,
 		} else if (ret == len)
 			break;
 	}
+	mutex_unlock(&nqx_dev->write_mutex);
 	return ret;
 }
 
@@ -508,6 +524,7 @@ static int nfc_open(struct inode *inode, struct file *filp)
 	mutex_lock(&nqx_dev->dev_ref_mutex);
 
 	if (nqx_dev->dev_ref_count == 0) {
+		WRITE_ONCE(nqx_dev->read_stopped, false);
 		nqx_enable_irq(nqx_dev);
 
 		if (gpio_is_valid(nqx_dev->firm_gpio)) {
@@ -681,33 +698,6 @@ int nfc_ioctl_power_states(struct file *filp, unsigned long arg)
 	return r;
 }
 
-#ifdef CONFIG_COMPAT
-static long nfc_compat_ioctl(struct file *pfile, unsigned int cmd,
-				unsigned long arg)
-{
-	long r = 0;
-
-	arg = (compat_u64)arg;
-	switch (cmd) {
-	case NFC_SET_PWR:
-		nfc_ioctl_power_states(pfile, arg);
-		break;
-	case ESE_SET_PWR:
-		nqx_ese_pwr(pfile->private_data, arg);
-		break;
-	case ESE_GET_PWR:
-		nqx_ese_pwr(pfile->private_data, 3);
-		break;
-	case SET_RX_BLOCK:
-		break;
-	case SET_EMULATOR_TEST_POINT:
-		break;
-	default:
-		r = -ENOTTY;
-	}
-	return r;
-}
-#endif
 
 /*
  * nfc_ioctl_core_reset_ntf()
@@ -745,6 +735,12 @@ unsigned int nfc_ioctl_nfcc_info(struct file *filp, unsigned long arg)
 	return r;
 }
 
+/* SNxxx encodes each GPIO in two bits: low, high, or unavailable (2). */
+static u32 nqx_gpio_status(int gpio)
+{
+	return gpio_is_valid(gpio) ? !!gpio_get_value_cansleep(gpio) : 2;
+}
+
 static long nfc_ioctl(struct file *pfile, unsigned int cmd,
 			unsigned long arg)
 {
@@ -773,7 +769,21 @@ static long nfc_ioctl(struct file *pfile, unsigned int cmd,
 			r = nqx_ese_pwr(nqx_dev, 3);
 		break;
 	case SET_RX_BLOCK:
+		if (arg > 1)
+			return -EINVAL;
+		WRITE_ONCE(nqx_dev->read_stopped, !arg);
+		if (!arg) {
+			atomic_inc(&nqx_dev->read_generation);
+			wake_up_all(&nqx_dev->read_wq);
+		}
 		break;
+	case NFC_GET_GPIO_STATUS: {
+		u32 status = nqx_gpio_status(nqx_dev->irq_gpio) |
+			(nqx_gpio_status(nqx_dev->en_gpio) << 2) |
+			(nqx_gpio_status(nqx_dev->firm_gpio) << 4);
+
+		return put_user(status, (u32 __user *)arg);
+	}
 	case SET_EMULATOR_TEST_POINT:
 		break;
 	case NFCC_INITIAL_CORE_RESET_NTF:
@@ -787,6 +797,16 @@ static long nfc_ioctl(struct file *pfile, unsigned int cmd,
 	}
 	return r;
 }
+
+#ifdef CONFIG_COMPAT
+static long nfc_compat_ioctl(struct file *file, unsigned int cmd,
+			     unsigned long arg)
+{
+	if (cmd == NFC_GET_GPIO_STATUS)
+		arg = (unsigned long)compat_ptr(arg);
+	return nfc_ioctl(file, cmd, arg);
+}
+#endif
 
 static const struct file_operations nfc_dev_fops = {
 	.owner = THIS_MODULE,
@@ -1405,6 +1425,7 @@ static int nqx_probe(struct i2c_client *client,
 	/* init mutex and queues */
 	init_waitqueue_head(&nqx_dev->read_wq);
 	mutex_init(&nqx_dev->read_mutex);
+	mutex_init(&nqx_dev->write_mutex);
 	mutex_init(&nqx_dev->dev_ref_mutex);
 	spin_lock_init(&nqx_dev->irq_enabled_lock);
 
@@ -1417,6 +1438,7 @@ static int nqx_probe(struct i2c_client *client,
 
 	nqx_dev->nqx_class = class_create(THIS_MODULE, CLASS_NAME);
 	if (IS_ERR(nqx_dev->nqx_class)) {
+		r = PTR_ERR(nqx_dev->nqx_class);
 		dev_err(&client->dev,
 			"%s: failed to register device class\n", __func__);
 		goto err_class_create;
@@ -1432,6 +1454,7 @@ static int nqx_probe(struct i2c_client *client,
 	nqx_dev->nqx_device = device_create(nqx_dev->nqx_class, NULL,
 					nqx_dev->devno, nqx_dev, DEVICE_NAME);
 	if (IS_ERR(nqx_dev->nqx_device)) {
+		r = PTR_ERR(nqx_dev->nqx_device);
 		dev_err(&client->dev,
 			"%s: failed to create the device\n", __func__);
 		goto err_device_create;
@@ -1507,6 +1530,7 @@ err_cdev_add:
 err_class_create:
 	unregister_chrdev_region(nqx_dev->devno, DEV_COUNT);
 err_char_dev_register:
+	mutex_destroy(&nqx_dev->write_mutex);
 	mutex_destroy(&nqx_dev->read_mutex);
 err_clkreq_gpio:
 	gpio_free(platform_data->clkreq_gpio);
@@ -1553,6 +1577,7 @@ static int nqx_remove(struct i2c_client *client)
 	device_destroy(nqx_dev->nqx_class, nqx_dev->devno);
 	class_destroy(nqx_dev->nqx_class);
 	unregister_chrdev_region(nqx_dev->devno, DEV_COUNT);
+	mutex_destroy(&nqx_dev->write_mutex);
 	mutex_destroy(&nqx_dev->read_mutex);
 	mutex_destroy(&nqx_dev->dev_ref_mutex);
 	gpio_free(nqx_dev->clkreq_gpio);

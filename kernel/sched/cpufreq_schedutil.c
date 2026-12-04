@@ -164,7 +164,6 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 				unsigned int next_freq)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned int cpu;
 
 	if (sg_policy->next_freq == next_freq)
 		return;
@@ -255,10 +254,18 @@ static void sugov_get_util(unsigned long *util, unsigned long *max, int cpu)
 
 	cfs_max = arch_scale_cpu_capacity(NULL, cpu);
 
-	*util = min(rq->cfs.avg.util_avg, cfs_max);
 	*max = cfs_max;
 
 	*util = boosted_cpu_util(cpu, &loadcpu->walt_load);
+
+	/*
+	 * Apply util-clamp last: this is the value that gets turned into a
+	 * frequency, so a sched_util_min/max (or cpu.uclamp.*) request has to
+	 * be visible here and nowhere earlier.
+	 */
+#ifdef CONFIG_UCLAMP_TASK
+	*util = uclamp_util_with(rq, *util, NULL);
+#endif
 }
 
 static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
@@ -268,6 +275,22 @@ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 
 	if (!sg_policy->tunables->iowait_boost_enable)
 		return;
+
+	/*
+	 * Clear stale boost before processing a new I/O wakeup.  This used to
+	 * live in the !SCHED_CPUFREQ_IOWAIT branch below, so it never ran on
+	 * the wakeups that re-arm the boost: the doubling resumed from a value
+	 * that should already have expired, holding frequency above what the
+	 * load justified.
+	 */
+	if (sg_cpu->iowait_boost) {
+		s64 delta_ns = time - sg_cpu->last_update;
+
+		if (delta_ns > TICK_NSEC) {
+			sg_cpu->iowait_boost = 0;
+			sg_cpu->iowait_boost_pending = false;
+		}
+	}
 
 	if (flags & SCHED_CPUFREQ_IOWAIT) {
 		if (sg_cpu->iowait_boost_pending)
@@ -281,14 +304,6 @@ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 				sg_cpu->iowait_boost = sg_cpu->iowait_boost_max;
 		} else {
 			sg_cpu->iowait_boost = sg_cpu->sg_policy->policy->min;
-		}
-	} else if (sg_cpu->iowait_boost) {
-		s64 delta_ns = time - sg_cpu->last_update;
-
-		/* Clear iowait_boost if the CPU apprears to have been idle. */
-		if (delta_ns > TICK_NSEC) {
-			sg_cpu->iowait_boost = 0;
-			sg_cpu->iowait_boost_pending = false;
 		}
 	}
 }
@@ -391,11 +406,9 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		s64 delta_ns;
 
 		/*
-		 * If the CPU utilization was last updated before the previous
-		 * frequency update and the time elapsed between the last update
-		 * of the CPU utilization and the last frequency update is long
-		 * enough, don't take the CPU into account as it probably is
-		 * idle now (and clear iowait_boost for it).
+		 * Ignore utilization older than the WALT window and its margin,
+		 * even if the policy frequency has not changed in that time.
+		 * The CPU is probably idle, so clear its iowait boost too.
 		 */
 		delta_ns = time - j_sg_cpu->last_update;
 		if (delta_ns > stale_ns) {
@@ -747,7 +760,13 @@ static void sugov_tunables_restore(struct cpufreq_policy *policy)
 
 	tunables->up_rate_limit_us = cached->up_rate_limit_us;
 	tunables->down_rate_limit_us = cached->down_rate_limit_us;
-	update_min_rate_limit_ns(sg_policy);
+	/*
+	 * No update_min_rate_limit_ns() here: this runs from sugov_init()
+	 * before sugov_start() has filled in up_rate_delay_ns and
+	 * down_rate_delay_ns, so it would compute min(0, 0) and leave the new
+	 * policy with a zero minimum interval.  sugov_start() refreshes it
+	 * once the delays actually exist.
+	 */
 }
 
 static int sugov_init(struct cpufreq_policy *policy)
@@ -792,8 +811,8 @@ static int sugov_init(struct cpufreq_policy *policy)
 		goto stop_kthread;
 	}
 
-	tunables->up_rate_limit_us = 500;
-	tunables->down_rate_limit_us = 20000;
+	tunables->up_rate_limit_us = 1000;
+	tunables->down_rate_limit_us = 10000;
 	tunables->iowait_boost_enable = false;
 
 	policy->governor_data = sg_policy;
@@ -858,10 +877,20 @@ static int sugov_start(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
 
+	/*
+	 * Read both tunables and derive the minimum under the attribute lock,
+	 * the same lock governor_store() holds while a sysfs write updates
+	 * them.  Without it a write landing between the two reads can leave
+	 * min_rate_limit_ns derived from one old and one new delay.
+	 */
+	mutex_lock(&sg_policy->tunables->attr_set.update_lock);
 	sg_policy->up_rate_delay_ns =
 		sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
 	sg_policy->down_rate_delay_ns =
 		sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
+	update_min_rate_limit_ns(sg_policy);
+	mutex_unlock(&sg_policy->tunables->attr_set.update_lock);
+
 	sg_policy->last_freq_update_time = 0;
 	sg_policy->next_freq = UINT_MAX;
 	sg_policy->work_in_progress = false;

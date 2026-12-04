@@ -26,6 +26,7 @@ export LC_COLLATE LC_NUMERIC
 
 # Avoid interference with shell env settings
 unexport GREP_OPTIONS
+unexport BASH_ENV
 
 # We are using a recursive build, so we need to do a little thinking
 # to get the ordering right.
@@ -366,8 +367,18 @@ HOST_LFS_CFLAGS := $(shell getconf LFS_CFLAGS 2>/dev/null)
 HOST_LFS_LDFLAGS := $(shell getconf LFS_LDFLAGS 2>/dev/null)
 HOST_LFS_LIBS := $(shell getconf LFS_LIBS 2>/dev/null)
 
+# LLVM=1 selects the full LLVM toolchain. Mainline gained this in v5.4; this
+# tree predates it, so build systems that pass only "LLVM=1 LLVM_IAS=1" (e.g.
+# Lineage's vendor/lineage/config/BoardConfigKernel.mk) silently kept both the
+# host and the target compiler on gcc -- which dies immediately on hosts that
+# only ship clang, at scripts/basic/fixdep.
+ifneq ($(LLVM),)
+HOSTCC       = clang
+HOSTCXX      = clang++
+else
 HOSTCC       = gcc
 HOSTCXX      = g++
+endif
 HOSTCFLAGS   := -Wall -Wmissing-prototypes -Wstrict-prototypes -O3 \
 		-fomit-frame-pointer -std=gnu11 -pipe $(HOST_LFS_CFLAGS)
 
@@ -398,6 +409,18 @@ AWK		= awk
 GENKSYMS	= scripts/genksyms/genksyms
 INSTALLKERNEL  := installkernel
 DEPMOD		= depmod
+
+# LLVM=1 overrides the gcc binutils above. Mirrors the mainline v5.10 block.
+ifneq ($(LLVM),)
+CC		= clang
+LD		= ld.lld
+AR		= llvm-ar
+NM		= llvm-nm
+OBJCOPY		= llvm-objcopy
+OBJDUMP		= llvm-objdump
+READELF		= llvm-readelf
+STRIP		= llvm-strip
+endif
 PERL		= perl
 PYTHON		= python
 CHECK		= sparse
@@ -752,15 +775,19 @@ ifeq ($(cc-name),gcc)
 KBUILD_CFLAGS	+= -mcpu=cortex-a76.cortex-a55 -mtune=cortex-a76.cortex-a55
 endif
 ifeq ($(cc-name),clang)
-KBUILD_CFLAGS	+= -mcpu=cortex-a55 -mtune=cortex-a55
-
-ifdef CONFIG_LTO_CLANG
-KBUILD_CFLAG	+= -fwhole-program-vtables
+# Optimize Clang target for Cortex-A76/Kryo 465
+CORTEX_TUNE_CFLAGS := $(call cc-option,-mcpu=cortex-a76 -mtune=cortex-a76,)
+ifeq ($(CORTEX_TUNE_CFLAGS),)
+$(warning $(CC) rejected -mcpu=cortex-a76 -mtune=cortex-a76, tuning for cortex-a76 only)
+CORTEX_TUNE_CFLAGS := -mcpu=cortex-a76
 endif
+KBUILD_CFLAGS	+= $(CORTEX_TUNE_CFLAGS)
 
 ifdef CONFIG_LLVM_POLLY
-KBUILD_CFLAGS	+= -mllvm -polly \
-		   -mllvm -polly-run-inliner \
+# Polly is a build-time option of LLVM itself, not something clang can add on
+# demand: a clang compiled without it rejects -mllvm -polly outright. AOSP and
+# distro clang builds leave it out, so probe instead of breaking every object.
+POLLY_CFLAGS	:= -mllvm -polly \
 		   -mllvm -polly-ast-use-context \
 		   -mllvm -polly-detect-keep-going \
 		   -mllvm -polly-invariant-load-hoisting \
@@ -768,28 +795,38 @@ KBUILD_CFLAGS	+= -mllvm -polly \
 		   -mllvm -polly-loopfusion-greedy=1 \
 		   -mllvm -polly-reschedule=1 \
 		   -mllvm -polly-postopts=1 \
-		   -mllvm -polly-num-threads=0 \
-		   -mllvm -polly-omp-backend=LLVM \
 		   -mllvm -polly-scheduling=dynamic \
 		   -mllvm -polly-scheduling-chunksize=1
 
-# Polly may optimise loops with dead paths beyound what the linker
-# can understand. This may negate the effect of the linker's DCE
-# so we tell Polly to perfom proven DCE on the loops it optimises
-# in order to preserve the overall effect of the linker's DCE.
+# Polly may optimise loops with dead paths beyond what the linker can see,
+# which would undo the linker's DCE, so ask Polly for proven DCE on the loops
+# it optimises. This has to live inside POLLY_CFLAGS: -polly-run-dce is
+# registered by Polly itself, so a clang built without Polly rejects it just
+# as hard as -polly, and it must not escape the probe below.
 ifdef CONFIG_LD_DEAD_CODE_DATA_ELIMINATION
-KBUILD_CFLAGS	+= -mllvm -polly-run-dce
+POLLY_CFLAGS	+= -mllvm -polly-run-dce
+endif
+ifneq ($(call cc-option,$(POLLY_CFLAGS),),)
+KBUILD_CFLAGS	+= $(POLLY_CFLAGS)
+else
+$(warning CONFIG_LLVM_POLLY=y but $(CC) has no Polly support, building without it)
 endif
 endif # CONFIG_LLVM_POLLY
 
 endif # $(cc-name),clang
 endif # CONFIG_CC_OPTIMIZE_FOR_SIZE
 
+# -mllvm is a clang driver option; GCC rejects it outright, so this block must
+# stay on the clang path (check-clang-specific-options also turns the symbol
+# off for other compilers so .config matches what is really built). The
+# cross-TU half of this feature lives with the LTO flags, which is the only
+# place it can take effect.
+ifeq ($(cc-name),clang)
 ifdef CONFIG_INLINE_OPTIMIZATION
-KBUILD_CFLAGS	+= -mllvm -inline-threshold=2000
-KBUILD_CFLAGS	+= -mllvm -inlinehint-threshold=3000
-KBUILD_CFLAGS   += -mllvm -unroll-threshold=1200
-KBUILD_LDFLAGS  += --plugin-opt=-import-instr-limit=40
+KBUILD_CFLAGS	+= -mllvm -inline-threshold=500
+KBUILD_CFLAGS	+= -mllvm -inlinehint-threshold=600
+KBUILD_CFLAGS	+= -mllvm -unroll-threshold=400
+endif
 endif
 
 # Tell gcc to never replace conditional load with a non-conditional one
@@ -966,8 +1003,16 @@ lto-clang-flags	:= -flto
 endif
 lto-clang-flags += -fvisibility=default $(call cc-option, -fsplit-lto-unit)
 
-# Limit inlining across translation units to reduce binary size
-LD_FLAGS_LTO_CLANG := -mllvm -import-instr-limit=5
+# Cross-translation-unit inlining budget. mainline picks 5 to keep the image
+# small for Android GKI; CONFIG_INLINE_OPTIMIZATION asks for a generous one,
+# so honour it here. Keep a single source of truth: two -import-instr-limit
+# options on one link command line override each other in argv order.
+ifdef CONFIG_INLINE_OPTIMIZATION
+lto-import-instr-limit := 40
+else
+lto-import-instr-limit := 5
+endif
+LD_FLAGS_LTO_CLANG := -mllvm -import-instr-limit=$(lto-import-instr-limit)
 
 KBUILD_LDFLAGS += $(LD_FLAGS_LTO_CLANG)
 KBUILD_LDFLAGS_MODULE += $(LD_FLAGS_LTO_CLANG)
@@ -1285,6 +1330,11 @@ PHONY += $(vmlinux-dirs)
 $(vmlinux-dirs): prepare scripts
 	$(Q)$(MAKE) $(build)=$@ need-builtin=1
 
+ifdef CONFIG_KSU
+# drivers/kernelsu/selinux/*.o include generated $(objtree)/security/selinux/flask.h
+drivers: security
+endif
+
 define filechk_kernel.release
 	echo "$(KERNELVERSION)$$($(CONFIG_SHELL) $(srctree)/scripts/setlocalversion $(srctree))"
 endef
@@ -1353,7 +1403,7 @@ endif
 endif
 
 # Disable clang-specific config options when using a different compiler
-clang-specific-configs := LTO_CLANG CFI_CLANG SHADOW_CALL_STACK INIT_STACK_ALL_ZERO
+clang-specific-configs := LTO_CLANG CFI_CLANG SHADOW_CALL_STACK INIT_STACK_ALL_ZERO INLINE_OPTIMIZATION
 
 PHONY += check-clang-specific-options
 check-clang-specific-options: $(KCONFIG_CONFIG) FORCE

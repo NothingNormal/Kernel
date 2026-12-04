@@ -96,6 +96,37 @@ void *hashtab_search(struct hashtab *h, const void *key)
 	return cur->datum;
 }
 
+void *hashtab_unlink(struct hashtab *h, const void *key)
+{
+	u32 hvalue;
+	struct hashtab_node *prev, *cur;
+	void *datum;
+
+	if (!h)
+		return NULL;
+
+	hvalue = h->hash_value(h, key);
+	prev = NULL;
+	cur = h->htable[hvalue];
+	while (cur && h->keycmp(h, key, cur->key) > 0) {
+		prev = cur;
+		cur = cur->next;
+	}
+
+	if (!cur || (h->keycmp(h, key, cur->key) != 0))
+		return NULL;
+
+	if (prev)
+		prev->next = cur->next;
+	else
+		h->htable[hvalue] = cur->next;
+
+	h->nel--;
+	datum = cur->datum;
+	kmem_cache_free(hashtab_node_cachep, cur);
+	return datum;
+}
+
 void hashtab_destroy(struct hashtab *h)
 {
 	u32 i;

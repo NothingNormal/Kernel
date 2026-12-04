@@ -14,6 +14,7 @@
 #include "sde_hw_reg_dma_v1_color_proc.h"
 #include "sde_hw_color_proc_common_v4.h"
 #include "sde_hw_kcal_ctrl.h"
+#include "sde_hw_anti_flicker.h"
 #include "sde_hw_ctl.h"
 #include "sde_hw_sspp.h"
 #include "sde_hwio.h"
@@ -898,6 +899,10 @@ void reg_dmav1_setup_dspp_igcv31(struct sde_hw_dspp *ctx, void *cfg)
 		DRM_ERROR("failed to kick off ret %d\n", rc);
 }
 
+static inline void
+reg_dmav1_sync_dspp_pa_hsicv17_kcal(struct sde_hw_dspp *ctx,
+                                    void *ctl, bool apply_active);
+
 static void _dspp_pccv4_off(struct sde_hw_dspp *ctx, void *cfg)
 {
 	struct sde_reg_dma_kickoff_cfg kick_off;
@@ -935,6 +940,8 @@ static void _dspp_pccv4_off(struct sde_hw_dspp *ctx, void *cfg)
 	rc = dma_ops->kick_off(&kick_off);
 	if (rc)
 		DRM_ERROR("failed to kick off ret %d\n", rc);
+
+	reg_dmav1_sync_dspp_pa_hsicv17_kcal(ctx, hw_cfg->ctl, false);
 }
 
 static int
@@ -1039,11 +1046,28 @@ reg_dmav1_setup_dspp_pa_hsicv17_apply(struct sde_hw_dspp *ctx,
 }
 
 static inline void
-reg_dmav1_setup_dspp_pa_hsicv17_kcal(struct sde_hw_dspp *ctx, void *ctl)
+reg_dmav1_sync_dspp_pa_hsicv17_kcal(struct sde_hw_dspp *ctx,
+                                    void *ctl, bool apply_active)
 {
-    struct drm_msm_pa_hsic hsic_cfg = sde_hw_kcal_hsic_struct();
+    struct sde_hw_kcal *kcal = sde_hw_kcal_get();
+    struct drm_msm_pa_hsic hsic_cfg;
+    bool reset;
     int rc;
 
+    if (kcal->enabled) {
+        if (!apply_active)
+            return;
+        kcal->hsic_reset_mask &= ~BIT(ctx->idx);
+        reset = false;
+    } else if (kcal->hsic_reset_mask & BIT(ctx->idx)) {
+        kcal->hsic_reset_mask &= ~BIT(ctx->idx);
+        reset = true;
+    } else {
+        return;
+    }
+
+    hsic_cfg = reset ?
+        sde_hw_kcal_hsic_neutral_struct() : sde_hw_kcal_hsic_struct();
     rc = reg_dmav1_setup_dspp_pa_hsicv17_apply(ctx, &hsic_cfg, ctl);
     if (rc)
         pr_err("kernel hsic application failed ret %d\n", rc);
@@ -1056,6 +1080,7 @@ void reg_dmav1_setup_dspp_pccv4(struct sde_hw_dspp *ctx, void *cfg)
 	struct sde_hw_cp_cfg *hw_cfg = cfg;
 	struct sde_hw_kcal *kcal = sde_hw_kcal_get();
 	struct sde_reg_dma_setup_ops_cfg dma_write_cfg;
+	struct drm_msm_pcc fallback_pcc;
 	struct drm_msm_pcc *pcc_cfg;
 	struct drm_msm_pcc_coeff *coeffs = NULL;
 	u32 *data = NULL;
@@ -1067,18 +1092,25 @@ void reg_dmav1_setup_dspp_pccv4(struct sde_hw_dspp *ctx, void *cfg)
 		return;
 
 	if (!hw_cfg->payload) {
-		DRM_DEBUG_DRIVER("disable pcc feature\n");
-		_dspp_pccv4_off(ctx, cfg);
-		return;
+		if (sde_anti_flicker_pcc_active()) {
+			memset(&fallback_pcc, 0, sizeof(fallback_pcc));
+			fallback_pcc.r.r = SDE_AF_PCC_UNITY;
+			fallback_pcc.g.g = SDE_AF_PCC_UNITY;
+			fallback_pcc.b.b = SDE_AF_PCC_UNITY;
+			pcc_cfg = &fallback_pcc;
+		} else {
+			DRM_DEBUG_DRIVER("disable pcc feature\n");
+			_dspp_pccv4_off(ctx, cfg);
+			return;
+		}
+	} else {
+		if (hw_cfg->len != sizeof(struct drm_msm_pcc)) {
+			DRM_ERROR("invalid size of payload len %d exp %zd\n",
+					hw_cfg->len, sizeof(struct drm_msm_pcc));
+			return;
+		}
+		pcc_cfg = hw_cfg->payload;
 	}
-
-	if (hw_cfg->len != sizeof(struct drm_msm_pcc)) {
-		DRM_ERROR("invalid size of payload len %d exp %zd\n",
-				hw_cfg->len, sizeof(struct drm_msm_pcc));
-		return;
-	}
-
-	pcc_cfg = hw_cfg->payload;
 
 	dma_ops = sde_reg_dma_get_ops();
 	dma_ops->reset_reg_dma_buf(dspp_buf[PCC][ctx->idx]);
@@ -1134,6 +1166,8 @@ void reg_dmav1_setup_dspp_pccv4(struct sde_hw_dspp *ctx, void *cfg)
 		data[i + 15] = coeffs->rb;
 		data[i + 18] = coeffs->gb;
 		data[i + 21] = coeffs->rgb;
+
+		sde_anti_flicker_pcc_adjust(data, i);
 	}
 
 	REG_DMA_SETUP_OPS(dma_write_cfg,
@@ -1162,8 +1196,7 @@ void reg_dmav1_setup_dspp_pccv4(struct sde_hw_dspp *ctx, void *cfg)
 	if (rc)
 		DRM_ERROR("failed to kick off ret %d\n", rc);
 
-	if (kcal->enabled)
-		reg_dmav1_setup_dspp_pa_hsicv17_kcal(ctx, hw_cfg->ctl);
+	reg_dmav1_sync_dspp_pa_hsicv17_kcal(ctx, hw_cfg->ctl, true);
 exit:
 	kfree(data);
 }
@@ -1186,6 +1219,8 @@ struct sde_reg_dma_setup_ops_cfg dma_write_cfg;
 	rc = reg_dma_dspp_check(ctx, cfg, HSIC);
 	if (rc)
 		return;
+
+	kcal->hsic_reset_mask &= ~BIT(ctx->idx);
 
 	if (!hw_cfg->payload) {
 		DRM_DEBUG_DRIVER("disable pa hsic feature\n");

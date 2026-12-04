@@ -98,8 +98,38 @@
 #include "netlabel.h"
 #include "audit.h"
 #include "avc_ss.h"
+#include <linux/ksu_hideapps.h>
 
 struct selinux_state selinux_state;
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
+extern bool ksu_selinux_hide_running __read_mostly;
+extern int my_setprocattr(const char *name, void *value, size_t size);
+#endif // #if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
+
+static int ksu_selinux_context_to_sid_masked(const void *value, size_t size,
+					     u32 *sid)
+{
+#ifdef CONFIG_KSU
+	struct selinux_state *eff_state =
+		ksu_selinux_hide_get_effective_state(&selinux_state);
+
+	if (eff_state != &selinux_state) {
+		u32 stock_sid;
+		int rc = security_context_to_sid(eff_state, value, size,
+						 &stock_sid, GFP_KERNEL);
+
+		if (!rc)
+			rc = security_context_to_sid(&selinux_state, value,
+						     size, sid, GFP_KERNEL);
+		return rc;
+	}
+	if (ksu_selinux_hide_should_mask_current() &&
+	    ksu_selinux_hide_is_ctx_hidden((const char *)value, size))
+		return -EINVAL;
+#endif
+	return security_context_to_sid(&selinux_state, value, size, sid,
+				       GFP_KERNEL);
+}
 
 /* SECMARK reference count */
 static atomic_t selinux_secmark_refcount = ATOMIC_INIT(0);
@@ -410,7 +440,9 @@ static int selinux_is_genfs_special_handling(struct super_block *sb)
 		!strcmp(sb->s_type->name, "rootfs") ||
 		(selinux_policycap_cgroupseclabel() &&
 		 (!strcmp(sb->s_type->name, "cgroup") ||
-		  !strcmp(sb->s_type->name, "cgroup2")));
+		  !strcmp(sb->s_type->name, "cgroup2"))) ||
+		/* Android: per-file labeling for functionfs endpoints */
+		!strcmp(sb->s_type->name, "functionfs");
 }
 
 static int selinux_is_sblabel_mnt(struct super_block *sb)
@@ -772,7 +804,9 @@ static int selinux_set_mnt_opts(struct super_block *sb,
 	    !strcmp(sb->s_type->name, "tracefs") ||
 	    !strcmp(sb->s_type->name, "pstore") ||
 	    !strcmp(sb->s_type->name, "binder") ||
-	    !strcmp(sb->s_type->name, "bpf"))
+	    !strcmp(sb->s_type->name, "bpf") ||
+	    !strcmp(sb->s_type->name, "securityfs") ||
+	    !strcmp(sb->s_type->name, "functionfs"))
 		sbsec->flags |= SE_SBGENFS;
 
 	if (!strcmp(sb->s_type->name, "sysfs") ||
@@ -3317,8 +3351,7 @@ static int selinux_inode_setxattr(struct dentry *dentry, const char *name,
 	if (rc)
 		return rc;
 
-	rc = security_context_to_sid(&selinux_state, value, size, &newsid,
-				     GFP_KERNEL);
+	rc = ksu_selinux_context_to_sid_masked(value, size, &newsid);
 	if (rc == -EINVAL) {
 		if (!has_cap_mac_admin(true)) {
 			struct audit_buffer *ab;
@@ -3461,6 +3494,21 @@ static int selinux_inode_getsecurity(struct inode *inode, const char *name, void
 	 * in-core context value, not a denial.
 	 */
 	isec = inode_security(inode);
+#ifdef CONFIG_KSU
+	if (ksu_selinux_hide_should_mask_current() &&
+	    ksu_selinux_hide_is_sid_nonstock(&selinux_state, isec->sid)) {
+		static const char stock_file_ctx[] = "u:object_r:system_file:s0";
+
+		size = sizeof(stock_file_ctx);
+		if (alloc) {
+			context = kmemdup(stock_file_ctx, size, GFP_KERNEL);
+			if (!context)
+				return -ENOMEM;
+			*buffer = context;
+		}
+		return size;
+	}
+#endif
 	if (has_cap_mac_admin(false))
 		error = security_sid_to_context_force(&selinux_state,
 						      isec->sid, &context,
@@ -6139,6 +6187,19 @@ static int selinux_getprocattr(struct task_struct *p,
 	if (!sid)
 		return 0;
 
+#ifdef CONFIG_KSU
+	if (ksu_selinux_hide_should_mask_current() &&
+	    ksu_selinux_hide_is_sid_nonstock(&selinux_state, sid)) {
+		static const char stock_proc_ctx[] = "u:r:kernel:s0";
+		char *spoof = kmemdup(stock_proc_ctx, sizeof(stock_proc_ctx),
+				      GFP_KERNEL);
+		if (!spoof)
+			return -ENOMEM;
+		*value = spoof;
+		return sizeof(stock_proc_ctx);
+	}
+#endif
+
 	error = security_sid_to_context(&selinux_state, sid, value, &len);
 	if (error)
 		return error;
@@ -6191,8 +6252,7 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
 			str[size-1] = 0;
 			size--;
 		}
-		error = security_context_to_sid(&selinux_state, value, size,
-						&sid, GFP_KERNEL);
+		error = ksu_selinux_context_to_sid_masked(value, size, &sid);
 		if (error == -EINVAL && !strcmp(name, "fscreate")) {
 			if (!has_cap_mac_admin(true)) {
 				struct audit_buffer *ab;
@@ -6290,6 +6350,17 @@ abort_change:
 	abort_creds(new);
 	return error;
 }
+
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
+static int handle_selinux_setprocattr(const char *name, void *value, size_t size)
+{
+	if ((likely(!strcmp(name, "current") &&
+				current_uid().val >= 10000 &&
+				ksu_selinux_hide_running)))
+		return my_setprocattr(name, value, size);
+	return selinux_setprocattr(name, value, size);
+}
+#endif // #if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 
 static int selinux_ismaclabel(const char *name)
 {
@@ -6834,7 +6905,11 @@ static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {
 	LSM_HOOK_INIT(d_instantiate, selinux_d_instantiate),
 
 	LSM_HOOK_INIT(getprocattr, selinux_getprocattr),
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
+	LSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),
+#else
 	LSM_HOOK_INIT(setprocattr, selinux_setprocattr),
+#endif // #if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 
 	LSM_HOOK_INIT(ismaclabel, selinux_ismaclabel),
 	LSM_HOOK_INIT(secctx_to_secid, selinux_secctx_to_secid),

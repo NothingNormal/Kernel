@@ -277,12 +277,50 @@ static DEFINE_MUTEX(reboot_mutex);
  *
  * reboot doesn't sync: do that yourself before calling this.
  */
+
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
+#include <linux/susfs_def.h>
+extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+extern void susfs_set_priority_uid_filter(void __user **user_info);
+#endif
+#elif defined(CONFIG_KSU_MANUAL_HOOK)
+extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+#endif
+
 SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 		void __user *, arg)
 {
 	struct pid_namespace *pid_ns = task_active_pid_ns(current);
 	char buffer[256];
 	int ret = 0;
+
+#if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
+	/*
+	 * LazyExec: a real reboot (LINUX_REBOOT_MAGIC1) never goes to KernelSU,
+	 * so the early return below can only swallow KernelSU's own supercalls.
+	 */
+	if (magic1 == LINUX_REBOOT_MAGIC1)
+		goto orig_flow;
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+	if (magic2 == SUSFS_MAGIC && cmd == CMD_SUSFS_SET_PRIORITY_UID_FILTER) {
+		if (current_uid().val != 0)
+			return 0;
+		susfs_set_priority_uid_filter(&arg);
+		return 0;
+	}
+#endif
+	ret = ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
+	if (ret) {
+		goto orig_flow;
+	}
+	return ret;
+orig_flow:
+#elif defined(CONFIG_KSU_MANUAL_HOOK)
+	if (magic1 != LINUX_REBOOT_MAGIC1 &&
+	    !ksu_handle_sys_reboot(magic1, magic2, cmd, &arg))
+		return 0;
+#endif
 
 	/* We only trust the superuser with rebooting the system. */
 	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))

@@ -21,6 +21,7 @@
 #include <linux/list.h>
 #include <linux/device.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 
 #ifdef CONFIG_TARGET_PROJECT_J20C
 #define ow_info	pr_err
@@ -79,12 +80,32 @@ static struct class *onewire_class;
 static int onewire_major;
 
 static int onewire_gpio_detected;
+/*
+ * Set by probe and cleared by ->remove() and by the probe error path.  The
+ * exported bit helpers test it so a caller that outlives the bus gets a
+ * "no device" result instead of dereferencing the devm-managed state.
+ */
 static struct onewire_gpio_data *g_onewire_data;
+
+static DEFINE_MUTEX(onewire_bus_mutex);
+
+void onewire_bus_lock(void)
+{
+	mutex_lock(&onewire_bus_mutex);
+}
+
+void onewire_bus_unlock(void)
+{
+	mutex_unlock(&onewire_bus_mutex);
+}
 
 unsigned char ow_reset(void)
 {
 	unsigned char presence = 0xFF;
 	unsigned long flags;
+
+	if (!g_onewire_data)
+		return presence;
 
 	raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 	ONE_WIRE_CONFIG_OUT;
@@ -155,6 +176,9 @@ unsigned char read_byte(void)
 	unsigned char value = 0;
 	unsigned long flags;
 
+	if (!g_onewire_data)
+		return 0xFF;
+
 	raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 	for (i = 0; i < 8; i++) {
 		if (read_bit())
@@ -171,6 +195,9 @@ void write_byte(char val)
 	unsigned char i;
 	unsigned char temp;
 	unsigned long flags;
+
+	if (!g_onewire_data)
+		return;
 
 	raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 	ONE_WIRE_CONFIG_OUT;
@@ -294,6 +321,8 @@ const char *buf, size_t count)
 	if (sscanf(buf, "%1u", &buf_int) != 1)
 		return -EINVAL;
 
+	onewire_bus_lock();
+
 	if (buf_int == 0) {
 		ONE_WIRE_OUT_LOW;
 		ow_log("gpio : OUT 0");
@@ -390,6 +419,7 @@ const char *buf, size_t count)
 		udelay(5);
 	}
 
+	onewire_bus_unlock();
 	return count;
 }
 
@@ -449,7 +479,6 @@ static int onewire_gpio_probe(struct platform_device *pdev)
 		goto onewire_pinctrl_err;
 
 	// request onewire gpio
-        gpio_free(onewire_data->ow_gpio);
 	if (gpio_is_valid(onewire_data->ow_gpio)) {
 		retval = gpio_request(onewire_data->ow_gpio,
 						"onewire gpio");
@@ -473,7 +502,9 @@ static int onewire_gpio_probe(struct platform_device *pdev)
 	onewire_data->gpio_cfg_reg = devm_ioremap(&pdev->dev,
 					(uint32_t)onewire_data->onewire_gpio_cfg_addr, 0x4);
 	ow_log("onewire_gpio_level_addr is %x; onewire_gpio_cfg_addr is %x", (uint32_t)(onewire_data->onewire_gpio_level_addr), (uint32_t)(onewire_data->onewire_gpio_cfg_addr));
-	ow_log("onewire_data->gpio_cfg_reg is %x; onewire_data->gpio_in_out_reg is %x", (uint32_t)(onewire_data->gpio_cfg_reg), (uint32_t)(onewire_data->gpio_in_out_reg));
+	ow_log("onewire_data->gpio_cfg_reg is %lx; onewire_data->gpio_in_out_reg is %lx",
+		(unsigned long)onewire_data->gpio_cfg_reg,
+		(unsigned long)onewire_data->gpio_in_out_reg);
 
 	// create device node
 	onewire_data->dev = device_create(onewire_class,
@@ -501,8 +532,7 @@ static int onewire_gpio_probe(struct platform_device *pdev)
 
 	return 0;
 onewire_syfs_create_link_err:
-	if (gpio_is_valid(onewire_data->ow_gpio))
-		sysfs_remove_file(&pdev->dev.kobj, &dev_attr_ow_gpio.attr);
+	sysfs_remove_file(&onewire_data->dev->kobj, &dev_attr_ow_gpio.attr);
 onewire_sysfs_ow_gpio_err:
 	device_destroy(onewire_class, onewire_major);
 onewire_interface_dev_create_err:
@@ -511,7 +541,14 @@ onewire_interface_dev_create_err:
 onewire_ow_gpio_err:
 onewire_pinctrl_err:
 onewire_parse_dt_err:
-	kfree(onewire_data);
+	/*
+	 * onewire_data is devm_kzalloc()ed; devres releases it on probe
+	 * failure.  Stop the bus before dropping the global pointer.
+	 */
+	onewire_bus_lock();
+	if (g_onewire_data == onewire_data)
+		g_onewire_data = NULL;
+	onewire_bus_unlock();
 	return retval;
 }
 
@@ -519,11 +556,30 @@ static int onewire_gpio_remove(struct platform_device *pdev)
 {
 	struct onewire_gpio_data *onewire_data = platform_get_drvdata(pdev);
 
-	if (gpio_is_valid(onewire_data->ow_gpio)) {
-		sysfs_remove_file(&pdev->dev.kobj, &dev_attr_ow_gpio.attr);
-		gpio_free(onewire_data->ow_gpio);
+	/*
+	 * Tear the char device down before taking the bus lock: sysfs removal
+	 * waits for a running store handler, and that handler takes the same
+	 * lock, so holding it here would deadlock.
+	 */
+	if (onewire_data->dev) {
+		sysfs_remove_link(&onewire_data->dev->kobj, "pltdev");
+		sysfs_remove_file(&onewire_data->dev->kobj, &dev_attr_ow_gpio.attr);
+		device_destroy(onewire_class, onewire_major);
+		onewire_data->dev = NULL;
 	}
-	kfree(onewire_data);
+
+	/*
+	 * Wait for a transaction that is already on the bus, then stop the
+	 * exported helpers from touching the state devres frees after this
+	 * function returns.
+	 */
+	onewire_bus_lock();
+	g_onewire_data = NULL;
+	onewire_bus_unlock();
+
+	if (gpio_is_valid(onewire_data->ow_gpio))
+		gpio_free(onewire_data->ow_gpio);
+	/* onewire_data is devm_kzalloc()ed, so devres frees it after ->remove(). */
 
 	return 0;
 }

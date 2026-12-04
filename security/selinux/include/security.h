@@ -441,4 +441,18 @@ extern void hashtab_cache_init(void);
 extern void selinux_nlmsg_init(void);
 extern int security_sidtab_hash_stats(struct selinux_state *state, char *page);
 
+#ifdef CONFIG_KSU
+extern struct selinux_state *selinux_ksu_get_stock_state(void);
+extern bool selinux_ksu_is_sid_nonstock(struct selinux_state *live_state, u32 sid);
+#else
+static inline struct selinux_state *selinux_ksu_get_stock_state(void)
+{
+	return NULL;
+}
+static inline bool selinux_ksu_is_sid_nonstock(struct selinux_state *live_state, u32 sid)
+{
+	return false;
+}
+#endif
+
 #endif /* _SELINUX_SECURITY_H_ */
