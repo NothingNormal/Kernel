@@ -9,30 +9,44 @@
 #include <linux/utsname.h>
 #include <linux/ksu_hideapps.h>
 
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+#include <linux/jump_label.h>
+extern struct static_key_false susfs_is_uname_spoof_buffer_set;
+extern void susfs_spoof_uname(struct new_utsname *tmp);
+#endif
+
 static int version_proc_show(struct seq_file *m, void *v)
 {
+	struct new_utsname tmp;
+	bool spoofed = false;
+
+	down_read(&uts_sem);
+	memcpy(&tmp, utsname(), sizeof(tmp));
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	if (static_branch_likely(&susfs_is_uname_spoof_buffer_set)) {
+		susfs_spoof_uname(&tmp);
+		spoofed = true;
+	}
+#endif
+	up_read(&uts_sem);
+
 	if (ksu_hideapps_is_current_hidden(KSU_HIDEAPP_FLAG_KALLSYMS_UNAME_HIDE)) {
-		char sys[__NEW_UTS_LEN + 1];
-		char rel[__NEW_UTS_LEN + 1];
-		char ver[__NEW_UTS_LEN + 1];
+		ksu_hideapps_sanitize_uts(tmp.release, sizeof(tmp.release),
+					  tmp.version, sizeof(tmp.version));
+		spoofed = true;
+	}
 
-		down_read(&uts_sem);
-		strscpy(sys, utsname()->sysname, sizeof(sys));
-		strscpy(rel, utsname()->release, sizeof(rel));
-		strscpy(ver, utsname()->version, sizeof(ver));
-		up_read(&uts_sem);
-
-		ksu_hideapps_sanitize_uts(rel, sizeof(rel), ver, sizeof(ver));
+	if (spoofed) {
 		seq_printf(m,
-			"%s version %s (build-user@build-host) (Android clang version 18.0.0) %s\n",
-			sys, rel, ver);
+			"%s version %s (build-user@build-host) (Android (8490178, based on r450784d) clang version 14.0.6, LLD 14.0.6) %s\n",
+			tmp.sysname, tmp.release, tmp.version);
 		return 0;
 	}
 
 	seq_printf(m, linux_proc_banner,
-		utsname()->sysname,
-		utsname()->release,
-		utsname()->version);
+		tmp.sysname,
+		tmp.release,
+		tmp.version);
 	return 0;
 }
 

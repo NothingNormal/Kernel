@@ -47,7 +47,7 @@ permissions:
 
 env:
   NEUTRON_TAG: ${{ github.event.inputs.neutron_tag || '06092026' }}
-  KSU_REF: bafca20219383678193b85ae34226a4b072a9d5d
+  KSU_REF: 38735c221bb0196021d0d5209012855ae1d71604
   NEUTRON_DIR: /home/runner/neutron-clang
   CCACHE_MAXSIZE: 4G
   CCACHE_COMPRESSLEVEL: 1

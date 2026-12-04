@@ -2235,9 +2235,13 @@ static void selinux_ksu_capture_stock_state(const struct selinux_state *src,
 	ksu_stock_max_type_id = policydb->p_types.nprim;
 	selinux_ksu_sanitize_stock_types(policydb);
 	selinux_mark_initialized(&ksu_stock_selinux_state);
+	/*
+	 * Allocate the stock status page in its initial post-boot state
+	 * (sequence=0, policyload=0, enforcing=1) while keeping
+	 * latest_granting=1 so /sys/fs/selinux/status matches stock Android
+	 * where init loads sepolicy once before status_page is ever opened.
+	 */
 	(void)selinux_kernel_status_page(&ksu_stock_selinux_state);
-	selinux_status_update_policyload(&ksu_stock_selinux_state,
-					 ksu_stock_selinux_ss.latest_granting);
 	smp_store_release(&ksu_stock_state_ready, true);
 
 	pr_info("SELinux: KSU captured stock selinux_state (len=%zu, types=%u, allow_unknown=%u)\n",
