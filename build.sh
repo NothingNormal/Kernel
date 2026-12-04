@@ -159,7 +159,7 @@ rm -rf AnyKernel
 # derive KSU_VERSION from `git rev-list --count HEAD`.
 # ---------------------------------------------------------------------------
 KSU_REPO="${KSU_REPO:-https://github.com/FinalEditing/KazeSU.git}"
-KSU_REF="${KSU_REF:-8fd572b6791526e7c4be5ef669a86e58d6587193}"
+KSU_REF="${KSU_REF:-bafca20219383678193b85ae34226a4b072a9d5d}"
 if [ ! -e KernelSU/.git ]; then
     rm -rf KernelSU
     git clone --filter=blob:none "$KSU_REPO" KernelSU || { echo " Failed to clone $KSU_REPO"; exit 1; }
