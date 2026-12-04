@@ -37,6 +37,7 @@ enum UID_SCHEME {
 /* STRUCT */
 /**********/
 /* sus_path */
+#define SUSFS_APP_STR_BUF_SIZE 65535
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 struct st_susfs_sus_path {
 	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
@@ -47,6 +48,11 @@ struct st_susfs_sus_path_list {
 	struct list_head                        list;
 	struct st_susfs_sus_path                info;
 	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+};
+
+struct st_susfs_sus_path_uid_filter {
+	char                                    app_strings[SUSFS_APP_STR_BUF_SIZE];
+	int                                     err;
 };
 #endif
 
@@ -161,7 +167,6 @@ struct st_susfs_sus_map {
 
 /* getpriority uid filter */
 #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-#define SUSFS_APP_STR_BUF_SIZE 65535
 struct st_susfs_priority_uid_filter {
 	char                                    app_strings[SUSFS_APP_STR_BUF_SIZE];
 	int                                     err;
@@ -192,6 +197,36 @@ struct st_susfs_version {
 	int                                     err;
 };
 
+/* runtime state query */
+struct st_susfs_runtime_state {
+	__u32                                   abi_version;
+	__u32                                   capabilities;
+	__u32                                   flags;
+	__u32                                   cmdline_len;
+	__u32                                   cmdline_hash;
+	__u32                                   sus_path_loop_count;
+	__u32                                   sus_kstat_count;
+	__u32                                   open_redirect_count;
+	__u32                                   priority_uid_count;
+	__u32                                   priority_strings_hash;
+	__u32                                   sus_path_uid_count;
+	__u32                                   sus_path_strings_hash;
+	char                                    uname_release[__NEW_UTS_LEN + 1];
+	char                                    uname_version[__NEW_UTS_LEN + 1];
+	char                                    reserved[2];
+	char                                    priority_app_strings[SUSFS_RUNTIME_FILTER_PREVIEW_SIZE];
+	char                                    sus_path_app_strings[SUSFS_RUNTIME_FILTER_PREVIEW_SIZE];
+	__s32                                   err;
+};
+
+/* path state verification */
+struct st_susfs_check_path_state {
+	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	__u32                                   kind;
+	__u32                                   active;
+	__s32                                   err;
+};
+
 /***********************/
 /* FORWARD DECLARATION */
 /***********************/
@@ -199,6 +234,8 @@ struct st_susfs_version {
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 void susfs_add_sus_path(void __user **user_info);
 void susfs_add_sus_path_loop(void __user **user_info);
+void susfs_set_sus_path_uid_filter(void __user **user_info);
+void susfs_parse_sus_path_app_strings(void);
 #endif
 
 /* sus_mount */
@@ -260,6 +297,8 @@ void susfs_set_avc_log_spoofing(void __user **user_info);
 void susfs_get_enabled_features(void __user **user_info);
 void susfs_show_variant(void __user **user_info);
 void susfs_show_version(void __user **user_info);
+void susfs_get_runtime_state(void __user **user_info);
+void susfs_check_path_state(void __user **user_info);
 
 void susfs_start_sdcard_monitor_fn(void);
 

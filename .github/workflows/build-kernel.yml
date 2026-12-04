@@ -47,7 +47,7 @@ permissions:
 
 env:
   NEUTRON_TAG: ${{ github.event.inputs.neutron_tag || '06092026' }}
-  KSU_REF: d69b560f0392eef666760868cea94ee298aab0b9
+  KSU_REF: 8fd572b6791526e7c4be5ef669a86e58d6587193
   NEUTRON_DIR: /home/runner/neutron-clang
   CCACHE_MAXSIZE: 4G
   CCACHE_COMPRESSLEVEL: 1
@@ -205,7 +205,7 @@ jobs:
           git clone --filter=blob:none https://github.com/FinalEditing/KazeSU.git KernelSU
           git -C KernelSU checkout -q "$KSU_REF"
           # 4.14 compat: apply patch only if this KazeSU ref does not already include it
-          if [ -f scripts/kazesu-4.14.patch ]; then
+          if [ -f scripts/kazesu-4.14.patch ] && [ ! -f KernelSU/kernel/extension/hideapps.c ]; then
             if ! git -C KernelSU apply --reverse --check ../scripts/kazesu-4.14.patch 2>/dev/null; then
               git -C KernelSU apply --check ../scripts/kazesu-4.14.patch
               git -C KernelSU apply ../scripts/kazesu-4.14.patch

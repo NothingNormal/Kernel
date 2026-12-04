@@ -159,7 +159,7 @@ rm -rf AnyKernel
 # derive KSU_VERSION from `git rev-list --count HEAD`.
 # ---------------------------------------------------------------------------
 KSU_REPO="${KSU_REPO:-https://github.com/FinalEditing/KazeSU.git}"
-KSU_REF="${KSU_REF:-d69b560f0392eef666760868cea94ee298aab0b9}"
+KSU_REF="${KSU_REF:-8fd572b6791526e7c4be5ef669a86e58d6587193}"
 if [ ! -e KernelSU/.git ]; then
     rm -rf KernelSU
     git clone --filter=blob:none "$KSU_REPO" KernelSU || { echo " Failed to clone $KSU_REPO"; exit 1; }
@@ -172,8 +172,8 @@ fi
 if [ "$(git -C KernelSU rev-parse HEAD)" != "$(git -C KernelSU rev-parse "$KSU_REF^{commit}" 2>/dev/null)" ]; then
     git -C KernelSU checkout -q "$KSU_REF" || { echo " Failed to check out KazeSU $KSU_REF (shallow clone? rm -rf KernelSU)"; exit 1; }
 fi
-# 4.14 compat: patch KazeSU main for Linux 4.14 manual-hook builds
-if [ -f scripts/kazesu-4.14.patch ]; then
+# 4.14 compat: patch KazeSU main for Linux 4.14 manual-hook builds (skip if already integrated)
+if [ -f scripts/kazesu-4.14.patch ] && [ ! -f KernelSU/kernel/extension/hideapps.c ]; then
     if ! git -C KernelSU apply --reverse --check ../scripts/kazesu-4.14.patch 2>/dev/null; then
         git -C KernelSU apply --check ../scripts/kazesu-4.14.patch || exit 1
         git -C KernelSU apply ../scripts/kazesu-4.14.patch || exit 1
@@ -213,8 +213,8 @@ make -j$(( $(nproc --all) + 2 )) O=out \
                       READELF="${TOOLCHAIN_BIN}/llvm-readelf" \
                       STRIP="${TOOLCHAIN_BIN}/llvm-strip" \
                       OBJSIZE="${TOOLCHAIN_BIN}/llvm-size" \
-                      KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE:-0x33f}" \
-                      KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH:-72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245}" \
+                      KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE:-0x340}" \
+                      KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH:-6f0a0236056e0a5e54bda86bf6912566f6e6e9f4502f5ece6b7028343b6133a7}" \
                       CONFIG_NO_ERROR_ON_MISMATCH=y
 rc=$?
 if command -v ccache >/dev/null 2>&1; then ccache -s 2>/dev/null | head -15; fi

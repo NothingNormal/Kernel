@@ -16,6 +16,7 @@
 #define CMD_SUSFS_SET_ANDROID_DATA_ROOT_PATH 0x55551 /* deprecated */
 #define CMD_SUSFS_SET_SDCARD_ROOT_PATH 0x55552 /* deprecated */
 #define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
+#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554
 #define CMD_SUSFS_ADD_SUS_MOUNT 0x55560 /* deprecated */
 #define CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS 0x55561
 #define CMD_SUSFS_UMOUNT_FOR_ZYGOTE_ISO_SERVICE 0x55562 /* deprecated */
@@ -36,6 +37,40 @@
 #define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING 0x60010
 #define CMD_SUSFS_ADD_SUS_MAP 0x60020
 #define CMD_SUSFS_SET_PRIORITY_UID_FILTER 0x60030
+#define CMD_SUSFS_GET_RUNTIME_STATE 0x60040
+#define CMD_SUSFS_CHECK_PATH_STATE 0x60041
+
+#define SUSFS_RUNTIME_STATE_ABI_VERSION 1
+#define SUSFS_RUNTIME_FILTER_PREVIEW_SIZE 4096
+
+/* Runtime-state capability bits */
+#define SUSFS_RT_CAP_ENABLE_LOG            (1U << 0)
+#define SUSFS_RT_CAP_AVC_LOG_SPOOFING      (1U << 1)
+#define SUSFS_RT_CAP_HIDE_SUS_MNTS         (1U << 2)
+#define SUSFS_RT_CAP_SPOOF_UNAME           (1U << 3)
+#define SUSFS_RT_CAP_SPOOF_CMDLINE         (1U << 4)
+#define SUSFS_RT_CAP_SUS_PATH              (1U << 5)
+#define SUSFS_RT_CAP_SUS_PATH_UID_FILTER   (1U << 6)
+#define SUSFS_RT_CAP_PRIORITY_UID_FILTER   (1U << 7)
+#define SUSFS_RT_CAP_SUS_KSTAT             (1U << 8)
+#define SUSFS_RT_CAP_SUS_MAP               (1U << 9)
+#define SUSFS_RT_CAP_OPEN_REDIRECT         (1U << 10)
+
+/* Runtime-state live boolean flags */
+#define SUSFS_RT_FLAG_ENABLE_LOG           (1U << 0)
+#define SUSFS_RT_FLAG_AVC_LOG_SPOOFING     (1U << 1)
+#define SUSFS_RT_FLAG_HIDE_SUS_MNTS        (1U << 2)
+#define SUSFS_RT_FLAG_UNAME_ACTIVE         (1U << 3)
+#define SUSFS_RT_FLAG_CMDLINE_ACTIVE       (1U << 4)
+#define SUSFS_RT_FLAG_PRIORITY_FILTER_SET  (1U << 5)
+#define SUSFS_RT_FLAG_SUS_PATH_FILTER_SET  (1U << 6)
+
+/* Path-state verification kinds */
+#define SUSFS_PATH_CHECK_SUS_PATH          1U
+#define SUSFS_PATH_CHECK_SUS_PATH_LOOP     2U
+#define SUSFS_PATH_CHECK_SUS_MAP           3U
+#define SUSFS_PATH_CHECK_SUS_KSTAT         4U
+#define SUSFS_PATH_CHECK_OPEN_REDIRECT     5U
 
 #define SUSFS_MAX_LEN_PATHNAME 256 // 256 should address many paths already unless you are doing some strange experimental stuff, then set your own desired length
 #define SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE 8192 // 8192 is enough I guess

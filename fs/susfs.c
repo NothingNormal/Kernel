@@ -210,6 +210,7 @@ bool susfs_get_orig_avd_allowed_rcu(u32 s_type, u32 t_type, u32 c_type, u32 *ori
 
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+static bool susfs_is_sus_path_uid_allowed(uid_t uid);
 DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
 static DEFINE_MUTEX(susfs_mutex_lock_sus_path);
 static LIST_HEAD(LH_SUS_PATH_LOOP);
@@ -397,6 +398,9 @@ bool susfs_is_inode_sus_path(struct inode *inode)
 	if (!susfs_is_current_proc_umounted_app()) {
 		return false;
 	}
+	if (susfs_is_sus_path_uid_allowed(current_uid().val)) {
+		return false;
+	}
 	if (!inode->i_mapping) {
 		SUSFS_LOGE("inode->i_mapping is NULL\n");
 		return false;
@@ -510,7 +514,7 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 			err = -ENOENT;
 			goto out_path_put_path;
 		}
-		if (is_update)
+		if (is_update && !(new_entry->info.flags & KSTAT_SPOOF_SIZE))
 			new_entry->info.spoofed_size = d_backing_inode(path.dentry)->i_size;
 
 		new_entry->is_fuse = true;
@@ -531,7 +535,7 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 		goto out_path_put_path;
 	}
 
-	if (is_update)
+	if (is_update && !(new_entry->info.flags & KSTAT_SPOOF_SIZE))
 		new_entry->info.spoofed_size = d_backing_inode(path.dentry)->i_size;
 
 	new_entry->is_fuse = false;
@@ -692,6 +696,8 @@ void susfs_update_sus_kstat(void __user **user_info) {
 	hash_for_each_safe(SUS_KSTAT_HLIST, bkt, tmp_hlist_node, tmp_entry, node) {
 		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
 			memcpy(&new_entry->info, &tmp_entry->info, sizeof(tmp_entry->info));
+			if (info.flags)
+				new_entry->info.flags = info.flags;
 			new_entry->info.target_ino = info.target_ino;
 			new_entry->target_ino = info.target_ino;
 			new_entry->is_fuse = tmp_entry->is_fuse;
@@ -1446,37 +1452,17 @@ static void susfs_restore_creds(struct cred *orig_cred) {
 	commit_creds(orig_cred);
 }
 
-/* priority uid filter */
-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-/*****************************************/
-/* getpriority uid filter (bitmap)       */
-/*****************************************/
-/* The uids that are hidden from the apps that abuse the getpriority syscall
- * to find out the existing uids. Only the uids within the app uid range
- * (10000 - 19999) are supported.
- */
-#define SUSFS_PRIORITY_UID_FILTER_MIN_UID 10000
-#define SUSFS_PRIORITY_UID_FILTER_MAX_UID 19999
-#define SUSFS_PRIORITY_UID_FILTER_UID_NUM (SUSFS_PRIORITY_UID_FILTER_MAX_UID - SUSFS_PRIORITY_UID_FILTER_MIN_UID + 1)
-#define SUSFS_PRIORITY_UID_FILTER_BITMAP_LEN BITS_TO_LONGS(SUSFS_PRIORITY_UID_FILTER_UID_NUM)
+/* shared app UID filter helpers (priority uid filter + sus_path uid filter) */
+#if defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)
+#define SUSFS_UID_FILTER_MIN_UID 10000
+#define SUSFS_UID_FILTER_MAX_UID 19999
+#define SUSFS_UID_FILTER_UID_NUM (SUSFS_UID_FILTER_MAX_UID - SUSFS_UID_FILTER_MIN_UID + 1)
+#define SUSFS_UID_FILTER_BITMAP_LEN BITS_TO_LONGS(SUSFS_UID_FILTER_UID_NUM)
 
-struct susfs_priority_uid_filter_bitmap {
+struct susfs_uid_filter_bitmap {
 	struct rcu_head			rcu;
-	unsigned long			bits[SUSFS_PRIORITY_UID_FILTER_BITMAP_LEN];
+	unsigned long			bits[SUSFS_UID_FILTER_BITMAP_LEN];
 };
-
-static struct susfs_priority_uid_filter_bitmap __rcu *priority_uid_filter_bitmap;
-static DEFINE_MUTEX(susfs_mutex_lock_priority_uid_filter);
-/*
- * The app package names of the apps that are currently filtered.
- * They are stored so that the uids of the apps can be resolved again whenever
- * the apps are installed or uninstalled, because the uid of an app changes
- * when the app is reinstalled.
- * Protected by susfs_mutex_lock_priority_uid_filter.
- */
-static char *susfs_priority_app_strings = NULL;
-/* Ensures that there is only one resolving thread running at the same time */
-static atomic_t susfs_priority_app_strings_running = ATOMIC_INIT(0);
 
 /*
  * Checks whether the given string is a valid app package name.
@@ -1507,7 +1493,7 @@ static bool susfs_is_valid_app_name(const char *app_name) {
  * Resolves the uid of the given app package name from /data/system/packages.list.
  * Returns 0 on success, a negative errno on failure.
  */
-static int susfs_resolve_priority_app_uid(const char *app_name, uid_t *uid) {
+static int susfs_resolve_app_uid(const char *app_name, uid_t *uid) {
 	struct file *fp;
 	char *buf = NULL;
 	char *line, *tmp, *p;
@@ -1589,8 +1575,8 @@ static int susfs_resolve_priority_app_uid(const char *app_name, uid_t *uid) {
 
 			vfree(buf);
 
-			if (*uid < SUSFS_PRIORITY_UID_FILTER_MIN_UID ||
-			    *uid > SUSFS_PRIORITY_UID_FILTER_MAX_UID)
+			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
+			    *uid > SUSFS_UID_FILTER_MAX_UID)
 				return -EINVAL;
 
 			return 0;
@@ -1603,17 +1589,7 @@ static int susfs_resolve_priority_app_uid(const char *app_name, uid_t *uid) {
 	return -ENOENT;
 }
 
-/*
- * Parses the comma separated list of the app package names, resolves the uid
- * of every app and maps the uids into the given bitmap.
- *
- * The spaces before and after the commas are ignored.
- * The given string is modified while it is being parsed.
- * If 'skip_failed' is true, the apps whose data path cannot be found are
- * skipped (they are uninstalled already), otherwise an error is returned.
- * Returns 0 on success, a negative errno on failure.
- */
-static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
+static int susfs_parse_app_names_to_bitmap(char *app_str, unsigned long *bits, bool skip_failed, const char *label) {
 	char *token = NULL;
 	char *saveptr = app_str;
 	uid_t uid = 0;
@@ -1631,27 +1607,249 @@ static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bo
 			return -EINVAL;
 		}
 
-		ret = susfs_resolve_priority_app_uid(token, &uid);
+		ret = susfs_resolve_app_uid(token, &uid);
 		if (ret) {
 			if (skip_failed)
 				continue;
 			return ret;
 		}
 
-		if (uid < SUSFS_PRIORITY_UID_FILTER_MIN_UID || uid > SUSFS_PRIORITY_UID_FILTER_MAX_UID) {
+		if (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID) {
 			SUSFS_LOGE("the uid %u of the app '%s' is out of the allowed range [%d, %d]\n",
-					uid, token, SUSFS_PRIORITY_UID_FILTER_MIN_UID,
-					SUSFS_PRIORITY_UID_FILTER_MAX_UID);
+					uid, token, SUSFS_UID_FILTER_MIN_UID,
+					SUSFS_UID_FILTER_MAX_UID);
 			if (!skip_failed)
 				return -EINVAL;
 			continue;
 		}
 
-		set_bit(uid - SUSFS_PRIORITY_UID_FILTER_MIN_UID, bits);
-		SUSFS_LOGI("app_name '%s', uid '%u' is now added to priority_uid_filter_bitmap\n", token, uid);
+		set_bit(uid - SUSFS_UID_FILTER_MIN_UID, bits);
+		SUSFS_LOGI("app_name '%s', uid '%u' is now added to %s\n", token, uid, label);
 	}
 
 	return 0;
+}
+#endif // #if defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)
+
+/* sus_path uid filter (allow-list) */
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+static struct susfs_uid_filter_bitmap __rcu *sus_path_uid_filter_bitmap;
+static DEFINE_MUTEX(susfs_mutex_lock_sus_path_uid_filter);
+static char *susfs_sus_path_app_strings = NULL;
+static atomic_t susfs_sus_path_app_strings_running = ATOMIC_INIT(0);
+static atomic_t susfs_sus_path_uid_filter_active = ATOMIC_INIT(0);
+
+static bool susfs_is_sus_path_uid_allowed(uid_t uid) {
+	struct susfs_uid_filter_bitmap *bitmap;
+	uid_t app_id = uid % 100000;
+
+	if (app_id < SUSFS_UID_FILTER_MIN_UID ||
+	    app_id > SUSFS_UID_FILTER_MAX_UID)
+		return false;
+
+	rcu_read_lock();
+	bitmap = rcu_dereference(sus_path_uid_filter_bitmap);
+	if (bitmap && test_bit(app_id - SUSFS_UID_FILTER_MIN_UID, bitmap->bits)) {
+		rcu_read_unlock();
+		return true;
+	}
+	rcu_read_unlock();
+	return false;
+}
+
+void susfs_set_sus_path_uid_filter(void __user **user_info) {
+	struct st_susfs_sus_path_uid_filter *info = NULL;
+	struct susfs_uid_filter_bitmap *new_bitmap = NULL;
+	struct susfs_uid_filter_bitmap *old_bitmap = NULL;
+	char *new_app_strings = NULL;
+	struct cred *orig_cred = NULL;
+	size_t app_str_len = 0;
+	int err = 0;
+
+	info = kvmalloc(sizeof(*info), GFP_KERNEL | __GFP_ZERO);
+	if (!info) {
+		err = -ENOMEM;
+		goto out_copy_to_user;
+	}
+
+	if (copy_from_user(info, (struct st_susfs_sus_path_uid_filter __user*)*user_info, sizeof(*info))) {
+		err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info->app_strings, '\0', sizeof(info->app_strings))) {
+		SUSFS_LOGE("the sus_path app names string is not null terminated\n");
+		err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
+	if (*info->app_strings == '\0') {
+		SUSFS_LOGE("the sus_path app names string cannot be empty\n");
+		err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
+	app_str_len = strlen(info->app_strings);
+	new_app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+	if (!new_app_strings) {
+		err = -ENOMEM;
+		goto out_copy_to_user;
+	}
+	memcpy(new_app_strings, info->app_strings, app_str_len + 1);
+
+	new_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+	if (!new_bitmap) {
+		err = -ENOMEM;
+		goto out_free_new_app_strings;
+	}
+
+	orig_cred = susfs_switch_to_ksu_domain();
+	if (!orig_cred) {
+		err = -EINVAL;
+		goto out_free_new_bitmap;
+	}
+
+	err = susfs_parse_app_names_to_bitmap(info->app_strings, new_bitmap->bits, true, "sus_path_uid_filter_bitmap");
+
+	susfs_restore_creds(orig_cred);
+	orig_cred = NULL;
+
+	if (err)
+		goto out_free_new_bitmap;
+
+	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
+	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
+	new_bitmap = NULL;
+	kvfree(susfs_sus_path_app_strings);
+	susfs_sus_path_app_strings = new_app_strings;
+	new_app_strings = NULL;
+	atomic_set(&susfs_sus_path_uid_filter_active, 1);
+	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+	synchronize_rcu();
+	if (old_bitmap)
+		kfree_rcu(old_bitmap, rcu);
+
+	SUSFS_LOGI("the sus_path uid filter is set\n");
+	err = 0;
+
+out_free_new_bitmap:
+	if (new_bitmap)
+		kfree(new_bitmap);
+out_free_new_app_strings:
+	if (new_app_strings)
+		kvfree(new_app_strings);
+out_copy_to_user:
+	if (copy_to_user(&((struct st_susfs_sus_path_uid_filter __user*)*user_info)->err, &err, sizeof(err))) {
+		err = -EFAULT;
+	}
+	SUSFS_LOGI("CMD_SUSFS_SET_SUS_PATH_UID_FILTER -> ret: %d\n", err);
+	if (info)
+		kvfree(info);
+}
+
+static int susfs_sus_path_app_strings_worker(void *data) {
+	struct susfs_uid_filter_bitmap *new_bitmap = NULL;
+	struct susfs_uid_filter_bitmap *old_bitmap = NULL;
+	struct cred *orig_cred = NULL;
+	char *app_strings = NULL;
+	size_t app_str_len = 0;
+	int ret = 0;
+
+	orig_cred = susfs_switch_to_ksu_domain();
+	if (!orig_cred)
+		goto out;
+
+	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+	if (susfs_sus_path_app_strings) {
+		app_str_len = strlen(susfs_sus_path_app_strings);
+		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+		if (app_strings)
+			memcpy(app_strings, susfs_sus_path_app_strings, app_str_len + 1);
+	}
+	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+
+	if (!app_strings)
+		goto out_restore_creds;
+
+	new_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+	if (!new_bitmap)
+		goto out_restore_creds;
+
+	ret = susfs_parse_app_names_to_bitmap(app_strings, new_bitmap->bits, true, "sus_path_uid_filter_bitmap");
+	if (ret)
+		goto out_restore_creds;
+
+	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
+	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
+	new_bitmap = NULL;
+	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+	synchronize_rcu();
+	if (old_bitmap)
+		kfree_rcu(old_bitmap, rcu);
+
+	SUSFS_LOGI("the uids of the sus_path uid filter are resolved again\n");
+
+out_restore_creds:
+	susfs_restore_creds(orig_cred);
+	orig_cred = NULL;
+out:
+	if (new_bitmap)
+		kfree(new_bitmap);
+	if (app_strings)
+		kvfree(app_strings);
+	atomic_set(&susfs_sus_path_app_strings_running, 0);
+
+	return ret;
+}
+
+void susfs_parse_sus_path_app_strings(void) {
+	if (!atomic_read(&susfs_sus_path_uid_filter_active))
+		return;
+
+	if (atomic_cmpxchg(&susfs_sus_path_app_strings_running, 0, 1))
+		return;
+
+	if (IS_ERR(kthread_run(susfs_sus_path_app_strings_worker, NULL, "susfs_sp_appstr"))) {
+		atomic_set(&susfs_sus_path_app_strings_running, 0);
+		SUSFS_LOGE("failed to create the thread susfs_sp_appstr\n");
+	}
+}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+
+/* priority uid filter */
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+/*****************************************/
+/* getpriority uid filter (bitmap)       */
+/*****************************************/
+/* The uids that are hidden from the apps that abuse the getpriority syscall
+ * to find out the existing uids. Only the uids within the app uid range
+ * (10000 - 19999) are supported.
+ */
+#define SUSFS_PRIORITY_UID_FILTER_MIN_UID SUSFS_UID_FILTER_MIN_UID
+#define SUSFS_PRIORITY_UID_FILTER_MAX_UID SUSFS_UID_FILTER_MAX_UID
+#define SUSFS_PRIORITY_UID_FILTER_UID_NUM SUSFS_UID_FILTER_UID_NUM
+#define SUSFS_PRIORITY_UID_FILTER_BITMAP_LEN SUSFS_UID_FILTER_BITMAP_LEN
+
+#define susfs_priority_uid_filter_bitmap susfs_uid_filter_bitmap
+
+static struct susfs_priority_uid_filter_bitmap __rcu *priority_uid_filter_bitmap;
+static DEFINE_MUTEX(susfs_mutex_lock_priority_uid_filter);
+/*
+ * The app package names of the apps that are currently filtered.
+ * They are stored so that the uids of the apps can be resolved again whenever
+ * the apps are installed or uninstalled, because the uid of an app changes
+ * when the app is reinstalled.
+ * Protected by susfs_mutex_lock_priority_uid_filter.
+ */
+static char *susfs_priority_app_strings = NULL;
+/* Ensures that there is only one resolving thread running at the same time */
+static atomic_t susfs_priority_app_strings_running = ATOMIC_INIT(0);
+static atomic_t susfs_priority_uid_filter_active = ATOMIC_INIT(0);
+
+static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
+	return susfs_parse_app_names_to_bitmap(app_str, bits, skip_failed, "priority_uid_filter_bitmap");
 }
 
 void susfs_set_priority_uid_filter(void __user **user_info) {
@@ -1743,9 +1941,11 @@ void susfs_set_priority_uid_filter(void __user **user_info) {
 	new_app_strings = NULL;
 	if (!is_uid_filter_set_before)
 		is_uid_filter_set_before = true;
+	atomic_set(&susfs_priority_uid_filter_active, 1);
 	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
 	synchronize_rcu();
-	kfree_rcu(old_bitmap, rcu);
+	if (old_bitmap)
+		kfree_rcu(old_bitmap, rcu);
 
 	SUSFS_LOGI("the priority uid filter is set\n");
 	err = 0;
@@ -1842,6 +2042,9 @@ out:
  * which must not be applied to the calling process.
  */
 void susfs_parse_priority_app_strings(void) {
+	if (!atomic_read(&susfs_priority_uid_filter_active))
+		return;
+
 	/* do not spawn a new thread if there is already one running */
 	if (atomic_cmpxchg(&susfs_priority_app_strings_running, 0, 1))
 		return;
@@ -1943,6 +2146,9 @@ void susfs_get_enabled_features(void __user **user_info) {
 	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SUS_PATH\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
 	if (info->err) goto out_copy_to_user;
 	buf_ptr = info->enabled_features + copied_size;
+	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SUS_PATH_UID_FILTER\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
+	if (info->err) goto out_copy_to_user;
+	buf_ptr = info->enabled_features + copied_size;
 #endif
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SUS_MOUNT\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
@@ -2035,6 +2241,340 @@ out_copy_to_user:
 		info.err = -EFAULT;
 	}
 	SUSFS_LOGI("CMD_SUSFS_SHOW_VERSION -> ret: %d\n", info.err);
+}
+
+/* FNV-1a 32-bit hash for exact runtime verification of long strings */
+static u32 susfs_fnv1a_32(const void *data, size_t len) {
+	const u8 *bytes = (const u8 *)data;
+	u32 hash = 2166136261U;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		hash ^= (u32)bytes[i];
+		hash *= 16777619U;
+	}
+	return hash;
+}
+
+/* get live runtime state */
+void susfs_get_runtime_state(void __user **user_info) {
+	struct st_susfs_runtime_state *info;
+	int err = 0;
+
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info) {
+		err = -ENOMEM;
+		if (copy_to_user(&((struct st_susfs_runtime_state __user*)*user_info)->err, &err, sizeof(err)))
+			err = -EFAULT;
+		SUSFS_LOGI("CMD_SUSFS_GET_RUNTIME_STATE -> ret: %d\n", err);
+		return;
+	}
+
+	info->abi_version = SUSFS_RUNTIME_STATE_ABI_VERSION;
+
+#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+	info->capabilities |= SUSFS_RT_CAP_ENABLE_LOG;
+	if (static_key_enabled(&susfs_is_log_enabled))
+		info->flags |= SUSFS_RT_FLAG_ENABLE_LOG;
+#endif
+
+	info->capabilities |= SUSFS_RT_CAP_AVC_LOG_SPOOFING;
+	if (static_key_enabled(&susfs_is_avc_log_spoofing_enabled))
+		info->flags |= SUSFS_RT_FLAG_AVC_LOG_SPOOFING;
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	info->capabilities |= SUSFS_RT_CAP_HIDE_SUS_MNTS;
+	if (static_key_enabled(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled))
+		info->flags |= SUSFS_RT_FLAG_HIDE_SUS_MNTS;
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	info->capabilities |= SUSFS_RT_CAP_SPOOF_UNAME;
+	if (static_key_enabled(&susfs_is_uname_spoof_buffer_set)) {
+		unsigned seq;
+
+		info->flags |= SUSFS_RT_FLAG_UNAME_ACTIVE;
+		do {
+			seq = read_seqbegin(&susfs_uname_seqlock);
+			strscpy(info->uname_release, my_uname.release, sizeof(info->uname_release));
+			strscpy(info->uname_version, my_uname.version, sizeof(info->uname_version));
+		} while (read_seqretry(&susfs_uname_seqlock, seq));
+	}
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+	info->capabilities |= SUSFS_RT_CAP_SPOOF_CMDLINE;
+	if (static_key_enabled(&susfs_is_fake_cmdline_or_bootconfig_buffer_set) &&
+	    fake_cmdline_or_bootconfig) {
+		char *tmp_cmdline;
+		unsigned seq;
+		size_t clen;
+
+		info->flags |= SUSFS_RT_FLAG_CMDLINE_ACTIVE;
+		tmp_cmdline = kmalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
+		if (tmp_cmdline) {
+			do {
+				seq = read_seqbegin(&susfs_fake_cmdline_or_bootconfig_seqlock);
+				strscpy(tmp_cmdline, fake_cmdline_or_bootconfig, SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE);
+			} while (read_seqretry(&susfs_fake_cmdline_or_bootconfig_seqlock, seq));
+			clen = strnlen(tmp_cmdline, SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE);
+			info->cmdline_len = (u32)clen;
+			info->cmdline_hash = susfs_fnv1a_32(tmp_cmdline, clen);
+			kfree(tmp_cmdline);
+		}
+	}
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	{
+		struct st_susfs_sus_path_list *cursor;
+		struct susfs_uid_filter_bitmap *bm;
+		int srcu_idx;
+		u32 count = 0;
+
+		info->capabilities |= SUSFS_RT_CAP_SUS_PATH | SUSFS_RT_CAP_SUS_PATH_UID_FILTER;
+
+		srcu_idx = srcu_read_lock(&susfs_srcu_sus_path_loop);
+		list_for_each_entry_rcu(cursor, &LH_SUS_PATH_LOOP, list) {
+			count++;
+		}
+		srcu_read_unlock(&susfs_srcu_sus_path_loop, srcu_idx);
+		info->sus_path_loop_count = count;
+
+		mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+		if (susfs_sus_path_app_strings) {
+			size_t slen = strlen(susfs_sus_path_app_strings);
+
+			info->flags |= SUSFS_RT_FLAG_SUS_PATH_FILTER_SET;
+			info->sus_path_strings_hash = susfs_fnv1a_32(susfs_sus_path_app_strings, slen);
+			strscpy(info->sus_path_app_strings, susfs_sus_path_app_strings, sizeof(info->sus_path_app_strings));
+		}
+		bm = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
+		if (bm)
+			info->sus_path_uid_count = (u32)bitmap_weight(bm->bits, SUSFS_UID_FILTER_UID_NUM);
+		mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+	}
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+	{
+		struct susfs_priority_uid_filter_bitmap *bm;
+
+		info->capabilities |= SUSFS_RT_CAP_PRIORITY_UID_FILTER;
+		mutex_lock(&susfs_mutex_lock_priority_uid_filter);
+		if (susfs_priority_app_strings) {
+			size_t slen = strlen(susfs_priority_app_strings);
+
+			info->flags |= SUSFS_RT_FLAG_PRIORITY_FILTER_SET;
+			info->priority_strings_hash = susfs_fnv1a_32(susfs_priority_app_strings, slen);
+			strscpy(info->priority_app_strings, susfs_priority_app_strings, sizeof(info->priority_app_strings));
+		}
+		bm = rcu_dereference_protected(priority_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
+		if (bm)
+			info->priority_uid_count = (u32)bitmap_weight(bm->bits, SUSFS_PRIORITY_UID_FILTER_UID_NUM);
+		mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
+	}
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+	{
+		struct st_susfs_sus_kstat_hlist *ks_entry;
+		int bkt;
+		u32 count = 0;
+
+		info->capabilities |= SUSFS_RT_CAP_SUS_KSTAT;
+		rcu_read_lock();
+		hash_for_each_rcu(SUS_KSTAT_HLIST, bkt, ks_entry, node) {
+			count++;
+		}
+		rcu_read_unlock();
+		info->sus_kstat_count = count;
+	}
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	info->capabilities |= SUSFS_RT_CAP_SUS_MAP;
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+	{
+		struct st_susfs_open_redirect_hlist *or_entry;
+		int srcu_idx;
+		int bkt;
+		u32 count = 0;
+
+		info->capabilities |= SUSFS_RT_CAP_OPEN_REDIRECT;
+		srcu_idx = srcu_read_lock(&susfs_srcu_open_redirect);
+		hash_for_each_rcu(OPEN_REDIRECT_HLIST, bkt, or_entry, node) {
+			if (!or_entry->reversed_lookup_only)
+				count++;
+		}
+		srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
+		info->open_redirect_count = count;
+	}
+#endif
+
+	info->err = 0;
+	if (copy_to_user((struct st_susfs_runtime_state __user*)*user_info, info, sizeof(*info))) {
+		err = -EFAULT;
+	}
+	SUSFS_LOGI("CMD_SUSFS_GET_RUNTIME_STATE -> ret: %d (caps=0x%x flags=0x%x)\n",
+			err ? err : info->err, info->capabilities, info->flags);
+	kfree(info);
+}
+
+/* verify whether a specific path is actively marked/registered in kernel runtime state */
+void susfs_check_path_state(void __user **user_info) {
+	struct st_susfs_check_path_state info = {0};
+
+	if (copy_from_user(&info, (struct st_susfs_check_path_state __user*)*user_info, sizeof(info))) {
+		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	info.active = 0;
+
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
+	    *info.target_pathname == '\0') {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
+	switch (info.kind) {
+	case SUSFS_PATH_CHECK_SUS_PATH:
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+		{
+			struct path path;
+			struct inode *inode;
+			struct fuse_inode *fi;
+
+			if (!kern_path(info.target_pathname, LOOKUP_FOLLOW, &path)) {
+				inode = d_backing_inode(path.dentry);
+				if (inode && inode->i_mapping) {
+					if (inode->i_sb && inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+						fi = get_fuse_inode(inode);
+						if ((fi && fi->inode.i_mapping &&
+						     test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags)) ||
+						    test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags))
+							info.active = 1;
+					} else if (test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags)) {
+						info.active = 1;
+					}
+				}
+				path_put(&path);
+			}
+			info.err = 0;
+		}
+#else
+		info.err = -EOPNOTSUPP;
+#endif
+		break;
+
+	case SUSFS_PATH_CHECK_SUS_PATH_LOOP:
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+		{
+			struct st_susfs_sus_path_list *cursor;
+			int srcu_idx;
+
+			srcu_idx = srcu_read_lock(&susfs_srcu_sus_path_loop);
+			list_for_each_entry_rcu(cursor, &LH_SUS_PATH_LOOP, list) {
+				if (!strcmp(cursor->target_pathname, info.target_pathname)) {
+					info.active = 1;
+					break;
+				}
+			}
+			srcu_read_unlock(&susfs_srcu_sus_path_loop, srcu_idx);
+			info.err = 0;
+		}
+#else
+		info.err = -EOPNOTSUPP;
+#endif
+		break;
+
+	case SUSFS_PATH_CHECK_SUS_MAP:
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		{
+			struct path path;
+			struct inode *inode;
+
+			if (!kern_path(info.target_pathname, LOOKUP_FOLLOW, &path)) {
+				inode = d_backing_inode(path.dentry);
+				if (inode && inode->i_mapping &&
+				    test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags))
+					info.active = 1;
+				path_put(&path);
+			}
+			info.err = 0;
+		}
+#else
+		info.err = -EOPNOTSUPP;
+#endif
+		break;
+
+	case SUSFS_PATH_CHECK_SUS_KSTAT:
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+		{
+			struct st_susfs_sus_kstat_hlist *ks_entry;
+			struct path path;
+			bool in_hlist = false;
+			bool is_fuse = false;
+			int bkt;
+
+			rcu_read_lock();
+			hash_for_each_rcu(SUS_KSTAT_HLIST, bkt, ks_entry, node) {
+				if (!strcmp(ks_entry->info.target_pathname, info.target_pathname)) {
+					in_hlist = true;
+					break;
+				}
+			}
+			rcu_read_unlock();
+
+			if (in_hlist && !kern_path(info.target_pathname, 0, &path)) {
+				if (susfs_is_inode_sus_kstat(d_backing_inode(path.dentry), &is_fuse))
+					info.active = 1;
+				path_put(&path);
+			}
+			info.err = 0;
+		}
+#else
+		info.err = -EOPNOTSUPP;
+#endif
+		break;
+
+	case SUSFS_PATH_CHECK_OPEN_REDIRECT:
+#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+		{
+			struct st_susfs_open_redirect_hlist *or_entry;
+			int srcu_idx;
+			int bkt;
+
+			srcu_idx = srcu_read_lock(&susfs_srcu_open_redirect);
+			hash_for_each_rcu(OPEN_REDIRECT_HLIST, bkt, or_entry, node) {
+				if (!or_entry->reversed_lookup_only &&
+				    !strcmp(or_entry->info.target_pathname, info.target_pathname)) {
+					info.active = 1;
+					break;
+				}
+			}
+			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
+			info.err = 0;
+		}
+#else
+		info.err = -EOPNOTSUPP;
+#endif
+		break;
+
+	default:
+		info.err = -EINVAL;
+		break;
+	}
+
+out_copy_to_user:
+	if (copy_to_user((struct st_susfs_check_path_state __user*)*user_info, &info, sizeof(info))) {
+		info.err = -EFAULT;
+	}
+	SUSFS_LOGI("CMD_SUSFS_CHECK_PATH_STATE(kind=%u) -> active=%u ret=%d\n",
+			info.kind, info.active, info.err);
 }
 
 /* kthread for checking if /sdcard/Android is accessible via fsnoitfy */
@@ -2255,7 +2795,9 @@ static void susfs_run_extra_works(struct work_struct *work) {
 }
 
 /* susfs_init */
-void susfs_init(void) {\
+void susfs_init(void) {
+	BUILD_BUG_ON(sizeof(struct st_susfs_runtime_state) != 8376);
+	BUILD_BUG_ON(sizeof(struct st_susfs_check_path_state) != 268);
 	SUSFS_LOGI("Initializing susfs_extra_works\n");
 	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 	SUSFS_LOGI("susfs is initialized! version: " SUSFS_VERSION " \n");

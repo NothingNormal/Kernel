@@ -62,7 +62,7 @@
 #### F. KazeSU Root, Kernel Modules & Privacy Isolation Stack
 - **KazeSU (`CONFIG_KSU=y`, Manual Hook + Stealth):**
   - Uses explicit manual hooks (`CONFIG_KSU_MANUAL_HOOK=y`, `CONFIG_KSU_MANUAL_SU=y`, `CONFIG_KSU_STEALTH=y`, UAPI 7) with KPROBES disabled.
-  - Strictly pinned to `com.kazesu.manager` signed with Obsidian Manager key (`KSU_EXPECTED_SIZE=0x33f`, cert SHA-256: `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`).
+  - Strictly pinned to `com.kazesu.manager` signed with Obsidian Manager key (`KSU_EXPECTED_SIZE=0x340`, cert SHA-256: `6f0a0236056e0a5e54bda86bf6912566f6e6e9f4502f5ece6b7028343b6133a7`).
 - **SUSFS v2.4.0 Addon:** All 11 `CONFIG_KSU_SUSFS_*` options enabled (`SUS_PATH`, `SUS_MOUNT`, `SUS_KSTAT`, `SPOOF_UNAME`, `ENABLE_LOG`, `HIDE_KSU_SUSFS_SYMBOLS`, `SPOOF_CMDLINE_OR_BOOTCONFIG`, `OPEN_REDIRECT`, `SUS_MAP`, `PRIORITY_UID_FILTER`).
 - **NoMount VFS Redirection (`CONFIG_NOMOUNT=y` + `CONFIG_KEYS=y`):** Built-in kernel VFS path redirection backend.
 - **Native 4.14 ARM64 KPM (`CONFIG_KPM=y`):** Native 4.14 kernel module loader with KPM symbol hiding in `kallsyms`.
@@ -78,7 +78,7 @@
 
 1. Download the latest `Obsidian-AI-KazeSU-miatoll-*.zip` from [**Kernel Releases**](https://github.com/FinalEditing/kernel_xiaomi_sm6250/releases/latest).
 2. Download and install the matching **Obsidian KazeSU Manager** (`KazeSU_*_arm64-v8a-release.apk` or `universal-release.apk`) from [**KazeSU Releases**](https://github.com/FinalEditing/KazeSU/releases/latest).
-   - **Important:** Only APKs signed with the Obsidian Manager certificate (`0x33f`, SHA-256 `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`) are authorized by this kernel build.
+   - **Important:** Only APKs signed with the Obsidian Manager certificate (`0x340`, SHA-256 `6f0a0236056e0a5e54bda86bf6912566f6e6e9f4502f5ece6b7028343b6133a7`) are authorized by this kernel build.
 3. Flash the AnyKernel3 zip in a `miatoll`-compatible recovery (AnyKernel3 automatically backs up `boot` and `dtbo` to `/sdcard/backup_boot.img` and `/sdcard/backup_dtbo.img` before patching).
 
 ---
@@ -142,7 +142,7 @@ cd kernel_xiaomi_sm6250
 - دعم `eBPF` و`BPF JIT` مع إصلاحات استقرار الـ `hashtab`، وتحكم `fq_codel` و`HTB` و`Netfilter/nftables`، ووحدتي `tcp_bic.ko` و`tcp_htcp.ko` بجانب `cubic` الافتراضي، وتحديثات أمنية من `CIP` لـ `USB` و`HID` و`Bluetooth`.
 
 #### و. منظومة الروت KazeSU والعزل والخصوصية
-- **KazeSU (`CONFIG_KSU_MANUAL_HOOK=y` + `STEALTH` + UAPI 7):** يعتمد خطافات يدوية صريحة دون `KPROBES`، ومرتبط حصريًا بتوقيع تطبيق `KazeSU Manager` (`com.kazesu.manager`, حجم الشهادة `0x33f`, بصمة SHA-256: `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`).
+- **KazeSU (`CONFIG_KSU_MANUAL_HOOK=y` + `STEALTH` + UAPI 7):** يعتمد خطافات يدوية صريحة دون `KPROBES`، ومرتبط حصريًا بتوقيع تطبيق `KazeSU Manager` (`com.kazesu.manager`, حجم الشهادة `0x340`, بصمة SHA-256: `6f0a0236056e0a5e54bda86bf6912566f6e6e9f4502f5ece6b7028343b6133a7`).
 - **إضافة `SUSFS v2.4.0`:** تفعيل جميع خيارات SUSFS الإحدى عشر في النواة.
 - **`NoMount` (`CONFIG_NOMOUNT=y`):** إعادة توجيه مسارات VFS مدمجة داخل النواة.
 - **`Native 4.14 ARM64 KPM` (`CONFIG_KPM=y`):** دعم وحدات النواة مع إخفاء رموزها من `kallsyms`.
@@ -158,7 +158,7 @@ cd kernel_xiaomi_sm6250
 
 1. نزّل أحدث نسخة نواة `Obsidian-AI-KazeSU-miatoll-*.zip` من [**صفحة إصدارات النواة**](https://github.com/FinalEditing/kernel_xiaomi_sm6250/releases/latest).
 2. نزّل وثبّت **تطبيق KazeSU Manager المتوافق** (`KazeSU_*_arm64-v8a-release.apk` أو `universal-release.apk`) من [**صفحة إصدارات KazeSU**](https://github.com/FinalEditing/KazeSU/releases/latest).
-   - **تنبيه مهم:** لن تمنح النواة صلاحيات المدير إلا للنسخة الموقّعة بشهادة Obsidian المعتمدة (`0x33f` / `72896f9683e18a2077e085d9c57984ee3d869796fea73cdce4c20434aad49245`).
+   - **تنبيه مهم:** لن تمنح النواة صلاحيات المدير إلا للنسخة الموقّعة بشهادة Obsidian المعتمدة (`0x340` / `6f0a0236056e0a5e54bda86bf6912566f6e6e9f4502f5ece6b7028343b6133a7`).
 3. ثبّت ملف الـ zip من خلال ريكفري مخصص لأجهزة `miatoll` (يقوم `AnyKernel3` تلقائيًا بأخذ نسخة احتياطية من `boot` و`dtbo` في `/sdcard/` قبل التفليش).
 
 ---
